@@ -28,7 +28,9 @@ forge doctor --repo .       # what each harness loads in this repository
   rules/<name>.md               omp rules: rulebook entries or TTSR triggers
 ```
 
-`{profile}` inside `context.md` or `rules.md` expands to the profile's absolute path, so the text can point at files stored next to it (for example a `knowledge/` directory). Keep the profile in a private git repository and clone it on every machine.
+`{profile}` inside `context.md` or `rules.md` expands to the profile's absolute path, so the text can point at files stored next to it (for example a `knowledge/` directory).
+
+The profile is a plain local directory: installing forge needs no repository of your own. Put it under git only if you want history or the same setup on several machines.
 
 Where each part goes:
 
