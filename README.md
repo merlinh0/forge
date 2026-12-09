@@ -1,0 +1,71 @@
+# forge
+
+Your agent setup, written once and applied everywhere. forge keeps one **profile**: instructions, hard rules, skills, rules and plugins. It installs that profile into [omp](https://github.com/can1357/oh-my-pi) and [Claude Code](https://code.claude.com) at the user level, so every session gets it, whatever directory it starts in and whichever model it runs.
+
+```sh
+uv tool install git+https://github.com/merlinh0/forge
+forge init                  # or: forge init --import-claude
+forge sync --dry-run        # preview
+forge sync
+forge doctor --repo .       # what each harness loads in this repository
+```
+
+## Why
+
+- **Harnesses don't share configuration.** omp never reads `~/.claude/` and Claude Code never reads `~/.omp/`. A rule written for one harness is missing from the other.
+- **omp subagents drop `AGENTS.md`.** They only keep `RULES.md`, so a rule every agent must follow has to live there.
+- **Repository rules are not loaded uniformly.** For example, omp does not load `.claude/rules/**`. `forge doctor --repo` shows these gaps.
+- **Plugins arrive one by one.** forge records each plugin's status (`trial` → `adopted` → `retired`) and the evidence behind it, so the setup changes on measurements instead of impressions.
+
+## The profile
+
+```
+~/.config/forge/profile/        (or $FORGE_PROFILE, or --profile)
+  forge.toml                    plugins and owned Claude settings
+  context.md                    long background for main sessions
+  rules.md                      short hard rules for every session, subagents included
+  skills/<name>/SKILL.md        skills
+  rules/<name>.md               omp rules: rulebook entries or TTSR triggers
+```
+
+`{profile}` inside `context.md` or `rules.md` expands to the profile's absolute path, so the text can point at files stored next to it (for example a `knowledge/` directory). Keep the profile in a private git repository and clone it on every machine.
+
+Where each part goes:
+
+| Profile | omp (`~/.omp/agent`) | Claude Code (`~/.claude`) |
+|---|---|---|
+| `context.md` | `AGENTS.md` (main sessions) | `CLAUDE.md`, after the rules |
+| `rules.md` | `RULES.md` (every session, subagents included) | `CLAUDE.md`, first |
+| `skills/<name>` | `skills/<name>` (symlink) | `skills/<name>` (symlink) |
+| `rules/<name>.md` | `rules/<name>.md` (symlink) | not used (omp rule format) |
+| `[[plugin]]` | `omp plugin install` | `claude plugin install` |
+| `[claude.settings]` | | top-level keys of `settings.json` |
+
+## Safety
+
+forge only changes what it owns.
+
+- **Ownership manifest.** `~/.local/state/forge/manifest.json` records the digest of every file, link and JSON key forge wrote.
+- **Conflicts are left alone.** A path that already exists and wasn't written by forge, or that changed since forge wrote it, is reported as a conflict and not touched. `forge sync --force` replaces it, after copying the previous version into `~/.local/state/forge/backups/<timestamp>/`.
+- **Removals are scoped.** A file removed from the profile is deleted only if it still holds what forge wrote. A plugin is uninstalled only if forge installed it.
+- **Writes are atomic and fail closed.** Each write goes to a temporary file that then replaces the target. An invalid `settings.json` stops the run instead of being overwritten.
+- **Plugins go through each harness's own plugin manager.** forge never copies plugin files itself.
+
+## Commands
+
+| Command | |
+|---|---|
+| `forge init [--import-claude]` | Creates a profile from the starter template. `--import-claude` starts from `~/.claude/CLAUDE.md` and `~/.claude/knowledge`. |
+| `forge sync [--dry-run] [--force]` | Installs the profile into every harness. |
+| `forge doctor [--repo PATH]` | Checks the profile, the harness CLIs and drift, and exits 1 when they are out of sync. `--repo` lists the repository's instruction files and which harness loads each one. |
+
+## Development
+
+```sh
+uv sync --group dev
+uv run ruff check src tests && uv run ruff format --check src tests
+uv run pyright
+uv run pytest -q
+```
+
+There are no runtime dependencies. The tests are hermetic: every home, state and profile directory is injected.

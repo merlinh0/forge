@@ -1,0 +1,213 @@
+"""Command line: `forge init | sync | doctor`."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.resources
+import os
+import shutil
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from . import __version__, harness, plugins, profile, repo, sync
+from .harness import Homes
+from .profile import Harness, ProfileError
+
+
+@dataclass(frozen=True)
+class Context:
+    """Everything the commands read from the machine, injected so tests never touch the real one."""
+
+    env: Mapping[str, str]
+    home: Path
+    run: plugins.Runner
+    has_cli: Callable[[Harness], bool]
+    out: Callable[[str], None]
+
+    @property
+    def homes(self) -> Homes:
+        return Homes.from_env(self.env, self.home)
+
+    @property
+    def state_dir(self) -> Path:
+        return Path(self.env.get("XDG_STATE_HOME") or self.home / ".local/state") / "forge"
+
+    def profile_dir(self, flag: Path | None) -> Path:
+        if flag:
+            return flag.expanduser()
+        if self.env.get("FORGE_PROFILE"):
+            return Path(self.env["FORGE_PROFILE"]).expanduser()
+        return Path(self.env.get("XDG_CONFIG_HOME") or self.home / ".config") / "forge/profile"
+
+    def show(self, path: Path | str) -> str:
+        text, home = str(path), str(self.home)
+        return "~" + text[len(home) :] if text == home or text.startswith(home + "/") else text
+
+
+def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
+    args = _parser().parse_args(argv)
+    ctx = ctx or Context(dict(os.environ), Path.home(), plugins.run_command, plugins.available, print)
+    try:
+        return args.handler(args, ctx)
+    except (ProfileError, sync.SyncError, plugins.PluginError) as e:
+        print(f"forge: error: {e}", file=sys.stderr)
+        return 2
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="forge", description="One profile of agent instructions, skills and plugins, synced into omp and Claude Code."
+    )
+    parser.add_argument("--version", action="version", version=f"forge {__version__}")
+    parser.add_argument("--profile", type=Path, help="profile directory (default: $FORGE_PROFILE, else ~/.config/forge/profile)")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    init = commands.add_parser("init", help="create a profile from the starter template")
+    init.add_argument("--import-claude", action="store_true", help="start from your ~/.claude/CLAUDE.md and ~/.claude/knowledge")
+    init.set_defaults(handler=cmd_init)
+
+    sync_cmd = commands.add_parser("sync", help="install the profile into every harness")
+    sync_cmd.add_argument("--dry-run", action="store_true", help="show the plan without changing anything")
+    sync_cmd.add_argument("--force", action="store_true", help="also replace conflicting paths, after backing them up")
+    sync_cmd.set_defaults(handler=cmd_sync)
+
+    doctor = commands.add_parser("doctor", help="check the profile, the harnesses and drift; exit 1 when out of sync")
+    doctor.add_argument("--repo", type=Path, help="also list which of this repository's instruction files each harness loads")
+    doctor.set_defaults(handler=cmd_doctor)
+    return parser
+
+
+# --- init -----------------------------------------------------------------------------------------
+
+
+def cmd_init(args: argparse.Namespace, ctx: Context) -> int:
+    target = ctx.profile_dir(args.profile)
+    if target.exists() and any(target.iterdir()):
+        raise ProfileError(f"{target} already exists and is not empty; nothing was changed")
+    template = importlib.resources.files("agent_forge") / "template"
+    with importlib.resources.as_file(template) as source:
+        shutil.copytree(source, target, dirs_exist_ok=True)
+    if args.import_claude:
+        _import_claude(ctx.homes.claude, target, ctx)
+    ctx.out(f"Created the profile in {ctx.show(target)}.")
+    ctx.out("Next: edit it (version it with git if you like), preview with `forge sync --dry-run`, then run `forge sync`.")
+    return 0
+
+
+def _import_claude(claude_home: Path, target: Path, ctx: Context) -> None:
+    instructions = claude_home / "CLAUDE.md"
+    if not instructions.is_file():
+        raise ProfileError(f"--import-claude: {instructions} not found")
+    text = instructions.read_text(encoding="utf-8")
+    knowledge = claude_home / "knowledge"
+    if knowledge.is_dir():
+        shutil.copytree(knowledge, target / "knowledge")
+        spellings = [str(knowledge)]
+        if knowledge.is_relative_to(ctx.home):
+            spellings.append("~/" + str(knowledge.relative_to(ctx.home)))
+        for spelling in spellings:
+            text = text.replace(spelling, "{profile}/knowledge")
+        ctx.out(f"Copied {ctx.show(knowledge)} into the profile; context.md now points at the copy.")
+    (target / "context.md").write_text(text, encoding="utf-8")
+    ctx.out(f"Imported {ctx.show(instructions)} as context.md.")
+
+
+# --- sync -----------------------------------------------------------------------------------------
+
+
+def cmd_sync(args: argparse.Namespace, ctx: Context) -> int:
+    prof = profile.load(ctx.profile_dir(args.profile))
+    manifest_path = ctx.state_dir / "manifest.json"
+    manifest = sync.load_manifest(manifest_path)
+    files = sync.plan(harness.desired(prof, ctx.homes), manifest.entries)
+    plugin_plan = plugins.plan(prof, set(manifest.plugins), ctx.run, ctx.has_cli)
+    _print_plan(files, plugin_plan, ctx)
+
+    if args.dry_run:
+        return 0
+    owned, owned_plugins = dict(manifest.entries), set(manifest.plugins)
+    backup_dir = ctx.state_dir / "backups" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    try:
+        sync.apply(files, owned, backup_dir, force=args.force)
+        for step in plugin_plan.steps:
+            plugins.apply(step, ctx.run)
+            (owned_plugins.add if step.action == "install" else owned_plugins.discard)(step.key)
+    finally:
+        sync.save_manifest(manifest_path, sync.Manifest(owned, frozenset(owned_plugins)))
+
+    if files.conflicts and not args.force:
+        backups = ctx.show(ctx.state_dir / "backups")
+        ctx.out(
+            f"{len(files.conflicts)} conflict(s) left untouched; review them, then run `forge sync --force` (backups: {backups})."
+        )
+        return 1
+    if args.force and files.conflicts:
+        ctx.out(f"Replaced {len(files.conflicts)} conflicting path(s); previous versions are in {ctx.show(backup_dir)}.")
+    ctx.out("In sync.")
+    return 0
+
+
+def _print_plan(files: sync.Plan, plugin_plan: plugins.PluginPlan, ctx: Context) -> None:
+    if not (files.pending or files.conflicts or plugin_plan.steps or plugin_plan.skipped):
+        ctx.out("Nothing to change.")
+        return
+    for change in files.pending:
+        ctx.out(f"  {change.action:<8} {ctx.show(change.address)}")
+    for conflict in files.conflicts:
+        ctx.out(f"  conflict {ctx.show(conflict.change.address)}: {conflict.reason}")
+    for step in plugin_plan.steps:
+        ctx.out(f"  {step.action:<8} plugin {step.plugin_id} ({step.harness})")
+    for reason in plugin_plan.skipped:
+        ctx.out(f"  skipped  plugins for {reason}")
+
+
+# --- doctor ---------------------------------------------------------------------------------------
+
+RULES_LINE_BUDGET = 60  # rules.md rides along with every request, subagents included
+
+
+def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
+    prof = profile.load(ctx.profile_dir(args.profile))
+    ok = True
+    ctx.out(f"profile  {ctx.show(prof.root)}")
+    for name, text in (("context.md", prof.context), ("rules.md", prof.rules)):
+        ctx.out(f"  {name:<11} {len(text.splitlines()) if text else 0} lines")
+    if prof.rules and len(prof.rules.splitlines()) > RULES_LINE_BUDGET:
+        warning = f"rules.md is over {RULES_LINE_BUDGET} lines and is sent with every request; move background to context.md"
+        ctx.out(f"  warning: {warning}")
+    ctx.out(f"  skills      {', '.join(s.name for s in prof.skills) or 'none'}")
+    ctx.out(f"  omp rules   {', '.join(r.stem for r in prof.omp_rules) or 'none'}")
+    for status in profile.STATUSES:
+        ids = [p.id for p in prof.plugins if p.status == status]
+        ctx.out(f"  {status:<11} {', '.join(ids) or 'none'}")
+
+    for name in profile.HARNESSES:
+        found = ctx.has_cli(name)
+        ok &= found
+        ctx.out(f"harness  {name:<6} {'found' if found else 'NOT on PATH'}")
+
+    manifest = sync.load_manifest(ctx.state_dir / "manifest.json")
+    files = sync.plan(harness.desired(prof, ctx.homes), manifest.entries)
+    plugin_plan = plugins.plan(prof, set(manifest.plugins), ctx.run, ctx.has_cli)
+    drift = bool(files.pending or files.conflicts or plugin_plan.steps)
+    ok &= not drift
+    ctx.out("sync     " + ("out of sync; `forge sync --dry-run` shows the changes" if drift else "in sync"))
+
+    if args.repo:
+        _print_repo_audit(args.repo.expanduser().resolve(), ctx)
+    return 0 if ok else 1
+
+
+def _print_repo_audit(root: Path, ctx: Context) -> None:
+    ctx.out(f"repo     {ctx.show(root)}")
+    found = repo.audit(root)
+    if not found:
+        ctx.out("  no instruction files found")
+    for item in found:
+        loaded = ", ".join(h for h, on in (("omp", item.source.omp), ("claude", item.source.claude)) if on) or "neither harness"
+        ctx.out(f"  {item.source.pattern:<26} {len(item.paths):>3} file(s)  loaded by {loaded}")
+        if item.source.note:
+            ctx.out(f"  {'':<26} {item.source.note}")

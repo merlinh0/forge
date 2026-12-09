@@ -1,0 +1,24 @@
+# forge profile. `forge sync` installs everything here into omp and Claude Code.
+#
+#   context.md            long background for main sessions (omp AGENTS.md, Claude CLAUDE.md)
+#   rules.md              short hard rules for every session, subagents included (omp RULES.md)
+#   skills/<name>/        skills, linked into both harnesses
+#   rules/<name>.md       omp rules: rulebook entries or TTSR triggers (condition, astCondition, question)
+#
+# `{profile}` in context.md or rules.md expands to this directory's absolute path.
+version = 1
+
+# Plugins come from marketplaces and are installed with each harness's own plugin manager.
+# status: "adopted" is installed, "trial" is not installed yet (evaluate it first), "retired" is
+# uninstalled if forge installed it. Record why in `evidence`.
+#
+# [[plugin]]
+# id = "ponytail@ponytail"
+# marketplace = "DietrichGebert/ponytail"
+# harnesses = ["omp", "claude"]
+# status = "adopted"
+# evidence = "https://github.com/DietrichGebert/ponytail#numbers"
+
+# Top-level keys forge owns in ~/.claude/settings.json; other keys are left alone.
+[claude.settings]
+attribution = { commit = "", pr = "", sessionUrl = false }

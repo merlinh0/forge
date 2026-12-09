@@ -1,0 +1,305 @@
+"""Plan, then apply: bring harness files to the state a profile describes.
+
+forge only touches what it owns. The manifest records, for every path (or JSON key) forge wrote,
+the digest of what it wrote. A path that exists but is not in the manifest, or that changed since
+forge wrote it, is a conflict: forge reports it and leaves it alone unless `--force` is given, in
+which case the previous content is moved to a timestamped backup first.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, cast
+
+MANIFEST_VERSION = 1
+
+
+class SyncError(Exception):
+    """forge cannot read the state it would change. Nothing was written for that path."""
+
+
+@dataclass(frozen=True)
+class File:
+    path: Path
+    content: str
+
+
+@dataclass(frozen=True)
+class Link:
+    path: Path
+    target: Path
+
+
+@dataclass(frozen=True)
+class JsonKey:
+    """One top-level key of a JSON object file; forge never touches the file's other keys."""
+
+    path: Path
+    key: str
+    value: object
+
+
+Item = File | Link | JsonKey
+Kind = Literal["file", "link", "json"]
+
+
+@dataclass(frozen=True)
+class Entry:
+    """What the manifest remembers about one owned address."""
+
+    kind: Kind
+    path: Path
+    key: str | None
+    digest: str
+
+
+Action = Literal["create", "update", "delete", "record", "forget"]
+
+
+@dataclass(frozen=True)
+class Change:
+    action: Action
+    subject: Item | Entry  # the desired item (create, update, record) or the owned entry (delete, forget)
+
+    @property
+    def address(self) -> str:
+        return address(self.subject)
+
+
+@dataclass(frozen=True)
+class Conflict:
+    change: Change  # what --force would do
+    reason: str
+
+
+@dataclass(frozen=True)
+class Plan:
+    changes: tuple[Change, ...]
+    conflicts: tuple[Conflict, ...]
+
+    @property
+    def pending(self) -> tuple[Change, ...]:
+        """Changes that alter the disk; record and forget only update the manifest."""
+        return tuple(c for c in self.changes if c.action in ("create", "update", "delete"))
+
+
+def address(item: Item | Entry) -> str:
+    key = item.key if isinstance(item, (JsonKey, Entry)) else None
+    return f"{item.path}#{key}" if key is not None else str(item.path)
+
+
+def entry_of(item: Item) -> Entry:
+    if isinstance(item, File):
+        return Entry("file", item.path, None, _file_digest(item.content.encode()))
+    if isinstance(item, Link):
+        return Entry("link", item.path, None, f"link:{item.target}")
+    return Entry("json", item.path, item.key, _json_digest(item.value))
+
+
+def current_digest(kind: Kind, path: Path, key: str | None) -> str | None:
+    """Digest of what is on disk now, comparable with Entry.digest; None when absent."""
+    if kind == "json":
+        data = _read_json_object(path)
+        return _json_digest(data[key]) if data is not None and key in data else None
+    if path.is_symlink():
+        return f"link:{os.readlink(path)}"
+    if path.is_file():
+        return _file_digest(path.read_bytes())
+    if path.exists():
+        return "dir" if path.is_dir() else "other"
+    return None
+
+
+def plan(items: Iterable[Item], manifest: dict[str, Entry]) -> Plan:
+    changes: list[Change] = []
+    conflicts: list[Conflict] = []
+    desired: dict[str, Item] = {}
+    for item in items:
+        if (addr := address(item)) in desired:
+            raise SyncError(f"{addr} is produced twice; two profile entries map to the same place")
+        desired[addr] = item
+
+    for addr, item in desired.items():
+        want = entry_of(item)
+        have = current_digest(want.kind, want.path, want.key)
+        owned = manifest.get(addr)
+        if have == want.digest:
+            if owned is None or owned.digest != want.digest:
+                changes.append(Change("record", item))
+        elif have is None:
+            changes.append(Change("create", item))
+        elif owned is not None and owned.digest == have:
+            changes.append(Change("update", item))
+        else:
+            reason = "changed since forge wrote it" if owned else "exists and was not written by forge"
+            conflicts.append(Conflict(Change("update", item), reason))
+
+    for addr, owned in manifest.items():
+        if addr in desired:
+            continue
+        have = current_digest(owned.kind, owned.path, owned.key)
+        if have is None:
+            changes.append(Change("forget", owned))
+        elif have == owned.digest:
+            changes.append(Change("delete", owned))
+        else:
+            conflicts.append(Conflict(Change("delete", owned), "no longer in the profile, but changed since forge wrote it"))
+
+    return Plan(tuple(changes), tuple(conflicts))
+
+
+def apply(result: Plan, owned: dict[str, Entry], backup_dir: Path, force: bool) -> None:
+    """Apply the plan, updating `owned` after each change so a failure midway still leaves it accurate.
+
+    Conflicts are skipped unless `force`; then the previous content is backed up before being replaced.
+    """
+    for change in result.changes:
+        _apply_one(change, owned, backup=None)
+    if force:
+        for conflict in result.conflicts:
+            _apply_one(conflict.change, owned, backup=backup_dir)
+
+
+def _apply_one(change: Change, owned: dict[str, Entry], backup: Path | None) -> None:
+    subject = change.subject
+    if backup and change.action in ("update", "delete"):
+        _backup(subject.path, backup)
+    if isinstance(subject, Entry):
+        if change.action == "delete":
+            _remove(subject)
+        owned.pop(change.address, None)
+        return
+    if change.action != "record":
+        _write(subject)
+    owned[change.address] = entry_of(subject)
+
+
+def _write(item: Item) -> None:
+    item.path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(item, File):
+        _replace_path(item.path)
+        _atomic_write(item.path, item.content.encode())
+    elif isinstance(item, Link):
+        _replace_path(item.path)
+        item.path.symlink_to(item.target)
+    else:
+        data = _read_json_object(item.path) or {}
+        data[item.key] = item.value
+        _atomic_write(item.path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+
+
+def _remove(entry: Entry) -> None:
+    if entry.kind != "json":
+        _replace_path(entry.path)
+        return
+    data = _read_json_object(entry.path)
+    if data is not None and entry.key in data:
+        del data[entry.key]
+        _atomic_write(entry.path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+
+
+def _replace_path(path: Path) -> None:
+    """Make room for a write. A directory reaching this point was already backed up by a forced conflict."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _backup(path: Path, backup_dir: Path) -> None:
+    if not (path.exists() or path.is_symlink()):
+        return
+    target = backup_dir / str(path.absolute()).lstrip("/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        target.symlink_to(os.readlink(path))
+    elif path.is_dir():
+        shutil.copytree(path, target, symlinks=True)
+    else:
+        shutil.copy2(path, target)
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".forge-tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _read_json_object(path: Path) -> dict[str, object] | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise SyncError(f"{path} is not valid JSON ({e}); fix it before running forge") from e
+    if not isinstance(data, dict):
+        raise SyncError(f"{path} does not hold a JSON object; forge only manages keys of an object")
+    return cast(dict[str, object], data)
+
+
+def _file_digest(data: bytes) -> str:
+    return "file:" + hashlib.sha256(data).hexdigest()
+
+
+def _json_digest(value: object) -> str:
+    return "json:" + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+# --- manifest persistence ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Manifest:
+    entries: dict[str, Entry]  # owned files, links and JSON keys, by address
+    plugins: frozenset[str]  # plugin installs forge made, as "<harness>:<plugin id>"
+
+
+def load_manifest(path: Path) -> Manifest:
+    if not path.exists():
+        return Manifest({}, frozenset())
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("version") != MANIFEST_VERSION:
+            raise SyncError(f"{path}: unsupported manifest version {data.get('version')!r}")
+        entries = {
+            addr: Entry(_kind(e["kind"]), Path(e["path"]), e.get("key"), e["digest"]) for addr, e in data["entries"].items()
+        }
+        plugins = frozenset(str(p) for p in data["plugins"])
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
+        raise SyncError(
+            f"{path} is corrupt ({e!r}); restore it from a backup or remove it and resolve conflicts with --force"
+        ) from e
+    return Manifest(entries, plugins)
+
+
+def save_manifest(path: Path, manifest: Manifest) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "version": MANIFEST_VERSION,
+        "entries": {
+            addr: {"kind": e.kind, "path": str(e.path), "key": e.key, "digest": e.digest}
+            for addr, e in sorted(manifest.entries.items())
+        },
+        "plugins": sorted(manifest.plugins),
+    }
+    _atomic_write(path, (json.dumps(data, indent=2) + "\n").encode())
+
+
+def _kind(value: object) -> Kind:
+    if value in ("file", "link", "json"):
+        return value
+    raise KeyError(f"unknown entry kind {value!r}")
