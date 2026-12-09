@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import __version__, attribution, bench, harness, plugins, profile, repo, sync
+from . import __version__, attribution, bench, harness, omp_settings, plugins, profile, repo, sync
 from .harness import Homes
 from .profile import Harness, ProfileError
 
@@ -54,7 +54,7 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
     ctx = ctx or Context(dict(os.environ), Path.home(), plugins.run_command, plugins.available, print, _forge_command())
     try:
         return args.handler(args, ctx)
-    except (ProfileError, sync.SyncError, plugins.PluginError, bench.BenchError, OSError) as e:
+    except (ProfileError, sync.SyncError, plugins.PluginError, omp_settings.SettingsError, bench.BenchError, OSError) as e:
         print(f"forge: error: {e}", file=sys.stderr)
         return 2
 
@@ -209,34 +209,39 @@ def cmd_sync(args: argparse.Namespace, ctx: Context) -> int:
     manifest = sync.load_manifest(manifest_path)
     files = sync.plan(harness.desired(prof, ctx.homes, ctx.forge_command), manifest.entries)
     plugin_plan = plugins.plan(prof, set(manifest.plugins), ctx.run, ctx.has_cli)
-    _print_plan(files, plugin_plan, ctx)
+    settings_plan = omp_settings.plan(prof, manifest.omp_settings, ctx.run, ctx.has_cli)
+    _print_plan(files, plugin_plan, settings_plan, ctx)
 
     if args.dry_run:
         return 0
     owned, owned_plugins = dict(manifest.entries), set(manifest.plugins) - set(plugin_plan.forget)
+    owned_settings = dict(manifest.omp_settings)
     backup_dir = ctx.state_dir / "backups" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     try:
         sync.apply(files, owned, backup_dir, force=args.force)
         for step in plugin_plan.steps:
             plugins.apply(step, ctx.run)
             (owned_plugins.add if step.action == "install" else owned_plugins.discard)(step.key)
+        omp_settings.apply(settings_plan, owned_settings, ctx.run, args.force, backup_dir / "omp-settings.json")
     finally:
-        sync.save_manifest(manifest_path, sync.Manifest(owned, frozenset(owned_plugins)))
+        sync.save_manifest(manifest_path, sync.Manifest(owned, frozenset(owned_plugins), owned_settings))
 
-    if files.conflicts and not args.force:
+    conflicts = len(files.conflicts) + len(settings_plan.conflicts)
+    if conflicts and not args.force:
         backups = ctx.show(ctx.state_dir / "backups")
-        ctx.out(
-            f"{len(files.conflicts)} conflict(s) left untouched; review them, then run `forge sync --force` (backups: {backups})."
-        )
+        ctx.out(f"{conflicts} conflict(s) left untouched; review them, then run `forge sync --force` (backups: {backups}).")
         return 1
-    if args.force and files.conflicts:
-        ctx.out(f"Replaced {len(files.conflicts)} conflicting path(s); previous versions are in {ctx.show(backup_dir)}.")
+    if args.force and conflicts:
+        ctx.out(f"Replaced {conflicts} conflict(s); previous versions are in {ctx.show(backup_dir)}.")
     ctx.out("In sync.")
     return 0
 
 
-def _print_plan(files: sync.Plan, plugin_plan: plugins.PluginPlan, ctx: Context) -> None:
-    if not (files.pending or files.conflicts or plugin_plan.steps or plugin_plan.skipped):
+def _print_plan(
+    files: sync.Plan, plugin_plan: plugins.PluginPlan, settings_plan: omp_settings.SettingsPlan, ctx: Context
+) -> None:
+    settings_changes = settings_plan.pending or settings_plan.conflicts or settings_plan.skipped
+    if not (files.pending or files.conflicts or plugin_plan.steps or plugin_plan.skipped or settings_changes):
         ctx.out("Nothing to change.")
         return
     for change in files.pending:
@@ -247,6 +252,12 @@ def _print_plan(files: sync.Plan, plugin_plan: plugins.PluginPlan, ctx: Context)
         ctx.out(f"  {step.action:<8} plugin {step.plugin_id} ({step.harness})")
     for reason in plugin_plan.skipped:
         ctx.out(f"  skipped  plugins for {reason}")
+    for setting in settings_plan.pending:
+        ctx.out(f"  {setting.action:<8} {setting.address}")
+    for setting_conflict in settings_plan.conflicts:
+        ctx.out(f"  conflict {setting_conflict.step.address}: {setting_conflict.reason}")
+    if settings_plan.skipped:
+        ctx.out(f"  skipped  omp settings: {settings_plan.skipped}")
 
 
 # --- doctor ---------------------------------------------------------------------------------------
@@ -265,6 +276,7 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
         ctx.out(f"  warning: {warning}")
     ctx.out(f"  skills      {', '.join(s.name for s in prof.skills) or 'none'}")
     ctx.out(f"  omp rules   {', '.join(r.stem for r in prof.omp_rules) or 'none'}")
+    ctx.out(f"  omp config  {', '.join(prof.omp_settings) or 'none'}")
     for status in profile.STATUSES:
         ids = [p.id for p in prof.plugins if p.status == status]
         ctx.out(f"  {status:<11} {', '.join(ids) or 'none'}")
@@ -277,7 +289,8 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
     manifest = sync.load_manifest(ctx.state_dir / "manifest.json")
     files = sync.plan(harness.desired(prof, ctx.homes, ctx.forge_command), manifest.entries)
     plugin_plan = plugins.plan(prof, set(manifest.plugins), ctx.run, ctx.has_cli)
-    drift = bool(files.pending or files.conflicts or plugin_plan.steps)
+    settings_plan = omp_settings.plan(prof, manifest.omp_settings, ctx.run, ctx.has_cli)
+    drift = bool(files.pending or files.conflicts or plugin_plan.steps or settings_plan.pending or settings_plan.conflicts)
     ok &= not drift
     ctx.out("sync     " + ("out of sync; `forge sync --dry-run` shows the changes" if drift else "in sync"))
 

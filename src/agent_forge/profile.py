@@ -15,6 +15,7 @@ text can point at files kept next to it (for example a knowledge/ directory).
 
 from __future__ import annotations
 
+import json
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -55,6 +56,8 @@ class Profile:
     omp_rules: tuple[Path, ...]
     plugins: tuple[Plugin, ...]
     claude_settings: dict[str, object]
+    # omp setting keys forge owns. A table value owns only its entries of that record setting, not the whole record.
+    omp_settings: dict[str, object]
 
 
 def load(root: Path) -> Profile:
@@ -67,7 +70,7 @@ def load(root: Path) -> Profile:
     except tomllib.TOMLDecodeError as e:
         raise ProfileError(f"{manifest}: {e}") from e
 
-    _only_keys(data, {"version", "plugin", "claude"}, str(manifest))
+    _only_keys(data, {"version", "plugin", "claude", "omp"}, str(manifest))
     if data.get("version") != SCHEMA_VERSION:
         raise ProfileError(f"{manifest}: version must be {SCHEMA_VERSION}, got {data.get('version')!r}")
     claude = _table(data.get("claude", {}), f"{manifest} [claude]")
@@ -76,6 +79,9 @@ def load(root: Path) -> Profile:
     if "hooks" in settings:
         # forge adds its own entries inside `hooks`; owning the whole key would fight them on every sync.
         raise ProfileError(f"{manifest} [claude.settings]: `hooks` cannot be set here; keep your hooks in settings.json")
+    omp = _table(data.get("omp", {}), f"{manifest} [omp]")
+    _only_keys(omp, {"settings"}, f"{manifest} [omp]")
+    omp_settings = _omp_settings(_table(omp.get("settings", {}), f"{manifest} [omp.settings]"), f"{manifest} [omp.settings]")
 
     entries = data.get("plugin", [])
     if not isinstance(entries, list):
@@ -96,7 +102,19 @@ def load(root: Path) -> Profile:
         omp_rules=_children(root / "rules", lambda p: p.is_file() and p.suffix == ".md"),
         plugins=plugins,
         claude_settings=settings,
+        omp_settings=omp_settings,
     )
+
+
+def _omp_settings(settings: dict[str, object], where: str) -> dict[str, object]:
+    for key, value in settings.items():
+        if not key or "#" in key:
+            raise ProfileError(f"{where}: {key!r} is not an omp setting key")
+        try:
+            json.dumps(value)  # omp takes records, arrays, booleans and numbers as JSON
+        except TypeError as e:
+            raise ProfileError(f"{where}: {key} must be a string, number, boolean, array or table") from e
+    return settings
 
 
 def _plugin(entry: dict[str, object], where: str) -> Plugin:

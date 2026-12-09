@@ -14,7 +14,9 @@ def test_loads_every_part_and_expands_profile_placeholder(tmp_path: Path) -> Non
     root = write_profile(
         tmp_path,
         {
-            "forge.toml": 'version = 1\n[claude.settings]\nmodel = "opus"\n' + PONYTAIL,
+            "forge.toml": 'version = 1\n[claude.settings]\nmodel = "opus"\n'
+            + '[omp.settings]\n"task.eager" = "preferred"\nmodelRoles = { fast = "haiku" }\n'
+            + PONYTAIL,
             "context.md": "See {profile}/knowledge/stacks.md\n",
             "rules.md": "- rule\n",
             "skills/ship/SKILL.md": "---\nname: ship\n---\n",
@@ -31,6 +33,7 @@ def test_loads_every_part_and_expands_profile_placeholder(tmp_path: Path) -> Non
     assert [s.name for s in profile.skills] == ["ship"]
     assert [r.name for r in profile.omp_rules] == ["no-silent-catch.md"]
     assert profile.claude_settings == {"model": "opus"}
+    assert profile.omp_settings == {"task.eager": "preferred", "modelRoles": {"fast": "haiku"}}
     (plugin,) = profile.plugins
     assert (plugin.id, plugin.marketplace_name, plugin.harnesses, plugin.status) == (
         "ponytail@ponytail",
@@ -55,6 +58,8 @@ def test_blank_context_counts_as_absent(tmp_path: Path) -> None:
         ('version = 1\n[[plugin]]\nid = "a@b"\nmarketplace = "x/b"\nharnesses = ["cursor"]\n', "each harness must be one of"),
         ("version = 1\n" + PONYTAIL + PONYTAIL, "listed twice"),
         ('version = 1\n[claude]\nsettings = "x"\n', "expected a table"),
+        ("version = 1\n[omp.settings]\nsince = 2026-01-01\n", "since must be a string, number, boolean, array or table"),
+        ('version = 1\n[omp.settings]\n"a#b" = 1\n', "'a#b' is not an omp setting key"),
         ("version = \n", "forge.toml"),
     ],
 )

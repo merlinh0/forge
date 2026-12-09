@@ -102,3 +102,31 @@ def test_failed_import_leaves_no_half_made_profile(home: Path, ctx: tuple[Contex
 
     assert not (home / ".config/forge/profile").exists()
     assert main(["init"], context) == 0
+
+
+def test_sync_sets_omp_settings_and_counts_their_conflicts(
+    home: Path, ctx: tuple[Context, list[str]], fake: FakeHarnesses
+) -> None:
+    context, out = ctx
+    main(["init"], context)
+    toml = home / ".config/forge/profile/forge.toml"
+    toml.write_text(toml.read_text() + '\n[omp.settings]\n"task.eager" = "preferred"\nmodelRoles = { fast = "haiku" }\n')
+    fake.omp_config["task.eager"] = "never"
+    out.clear()
+
+    assert main(["sync", "--dry-run"], context) == 0
+    assert "  set      omp:modelRoles#fast" in out
+    assert "  conflict omp:task.eager: already set, not by forge" in out
+    assert fake.omp_config == {"task.eager": "never"}
+
+    assert main(["sync"], context) == 1
+    assert fake.omp_config == {"task.eager": "never", "modelRoles": {"fast": "haiku"}}
+    assert main(["doctor"], context) == 1
+
+    assert main(["sync", "--force"], context) == 0
+    assert fake.omp_config == {"task.eager": "preferred", "modelRoles": {"fast": "haiku"}}
+    manifest = json.loads((home / ".local/state/forge/manifest.json").read_text())
+    assert sorted(manifest["omp_settings"]) == ["omp:modelRoles#fast", "omp:task.eager"]
+    out.clear()
+    assert main(["doctor"], context) == 0
+    assert "  omp config  task.eager, modelRoles" in out

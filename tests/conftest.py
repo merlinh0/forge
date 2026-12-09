@@ -21,8 +21,18 @@ def write_profile(root: Path, files: dict[str, str]) -> Path:
     return root
 
 
+# The omp settings the tests use, with omp's type for each; `omp config` refuses any other key.
+OMP_SETTING_TYPES = {
+    "task.eager": "enum",
+    "task.enableEffort": "boolean",
+    "modelRoles": "record",
+    "task.agentModelOverrides": "record",
+    "task.agentMcp": "record",
+}
+
+
 class FakeHarnesses:
-    """Stands in for the `omp plugin` and `claude plugin` CLIs, keeping their state in memory."""
+    """Stands in for the `omp plugin`, `omp config` and `claude plugin` CLIs, keeping their state in memory."""
 
     def __init__(self) -> None:
         self.installed: dict[str, set[str]] = {"omp": set(), "claude": set()}
@@ -30,6 +40,7 @@ class FakeHarnesses:
         self.marketplaces: dict[str, set[str]] = {"omp": set(), "claude": set()}
         self.calls: list[list[str]] = []
         self.missing: set[str] = set()
+        self.omp_config: dict[str, object] = {}  # what omp's global config.yml sets
 
     def has_cli(self, harness: Harness) -> bool:
         return harness not in self.missing
@@ -39,6 +50,8 @@ class FakeHarnesses:
         argv = list(argv)
         self.calls.append(argv)
         harness, action = argv[0], argv[2:]
+        if argv[:2] == ["omp", "config"]:
+            return self._omp_config(argv)
         match action:
             case ["list", "--json"]:
                 entries = [{"id": i, "scope": "user"} for i in sorted(self.installed[harness])]
@@ -64,8 +77,29 @@ class FakeHarnesses:
                 raise AssertionError(f"unexpected command {argv}")
         return ""
 
+    def _omp_config(self, argv: list[str]) -> str:
+        """Mirrors omp 2026.12: strings are taken as they are, other types as JSON; a record is replaced whole."""
+        key = argv[3] if len(argv) > 3 else ""
+        if argv[2] != "list" and key not in OMP_SETTING_TYPES:
+            raise PluginError(f"`{' '.join(argv)}` exited with 1: Unknown setting: {key}")
+        match argv[2:]:
+            case ["list", "--scope", "global", "--json"]:
+                listed = {k: {"value": v, "type": OMP_SETTING_TYPES[k], "description": ""} for k, v in self.omp_config.items()}
+                return json.dumps(listed)
+            case ["get", _, "--json"]:
+                setting = {"key": key, "value": self.omp_config.get(key), "type": OMP_SETTING_TYPES[key], "description": ""}
+                return json.dumps(setting)
+            case ["set", _, value]:
+                self.omp_config[key] = value if OMP_SETTING_TYPES[key] in ("string", "enum") else json.loads(value)
+                return f"✓ Set {key} = {value}\n"
+            case ["reset", _]:
+                self.omp_config.pop(key, None)
+                return f"✓ Reset {key}\n"
+            case _:
+                raise AssertionError(f"unexpected command {argv}")
+
     def mutations(self) -> list[list[str]]:
-        return [c for c in self.calls if "list" not in c]
+        return [c for c in self.calls if "list" not in c and "get" not in c]
 
 
 @pytest.fixture

@@ -358,11 +358,12 @@ def _json_digest(value: object) -> str:
 class Manifest:
     entries: dict[str, Entry]  # owned files, links and JSON keys, by address
     plugins: frozenset[str]  # plugin installs forge made, as "<harness>:<plugin id>"
+    omp_settings: dict[str, str]  # omp settings forge wrote, "omp:<key>" or "omp:<key>#<entry>" -> digest of the value
 
 
 def load_manifest(path: Path) -> Manifest:
     if not path.exists():
-        return Manifest({}, frozenset())
+        return Manifest({}, frozenset(), {})
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("version") != MANIFEST_VERSION:
@@ -371,11 +372,12 @@ def load_manifest(path: Path) -> Manifest:
             addr: Entry(_kind(e["kind"]), Path(e["path"]), e.get("key"), e["digest"]) for addr, e in data["entries"].items()
         }
         plugins = frozenset(str(p) for p in data["plugins"])
+        omp_settings = {str(addr): str(digest) for addr, digest in data.get("omp_settings", {}).items()}
     except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
         raise SyncError(
             f"{path} is corrupt ({e!r}); restore it from a backup or remove it and resolve conflicts with --force"
         ) from e
-    return Manifest(entries, plugins)
+    return Manifest(entries, plugins, omp_settings)
 
 
 def save_manifest(path: Path, manifest: Manifest) -> None:
@@ -387,6 +389,7 @@ def save_manifest(path: Path, manifest: Manifest) -> None:
             for addr, e in sorted(manifest.entries.items())
         },
         "plugins": sorted(manifest.plugins),
+        "omp_settings": dict(sorted(manifest.omp_settings.items())),
     }
     _atomic_write(path, (json.dumps(data, indent=2) + "\n").encode())
 

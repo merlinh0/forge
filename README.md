@@ -21,7 +21,7 @@ forge doctor --repo .       # what each harness loads in this repository
 
 ```
 ~/.config/forge/profile/        (or $FORGE_PROFILE, or --profile)
-  forge.toml                    plugins and owned Claude settings
+  forge.toml                    plugins, owned Claude settings and owned omp settings
   context.md                    long background
   rules.md                      short hard rules, placed before the background
   skills/<name>/SKILL.md        skills
@@ -41,6 +41,26 @@ Where each part goes:
 | `rules/<name>.md` | `rules/<name>.md` (symlink) | not used (omp rule format) |
 | `[[plugin]]` | `omp plugin install` | `claude plugin install` |
 | `[claude.settings]` | | top-level keys of `settings.json` |
+| `[omp.settings]` | settings in `config.yml`, through `omp config` | |
+
+### omp settings
+
+`[omp.settings]` sets omp's global settings. omp keeps them in YAML, so forge goes through `omp config` instead of editing the file. Each key is an omp setting key (`omp config list` shows them); quote dotted keys, because TOML reads `task.eager = …` as a table named `task`.
+
+- A string, number, boolean or array: forge owns the whole setting.
+- A table: forge owns only the entries it lists in that record setting, merged into the record you already have. Your other entries stay.
+
+For example, to route subagents by kind:
+
+```toml
+[omp.settings]
+modelRoles = { fast = "anthropic/claude-haiku-4-5", balanced = "anthropic/claude-sonnet-4-6", frontier = "anthropic/claude-opus-5-5" }
+"task.agentModelOverrides" = { scout = "@fast", task = "@balanced", reviewer = "@frontier" }
+"task.agentMcp" = { scout = "none" }
+"task.enableEffort" = true
+```
+
+A setting removed from the profile goes back to omp's default (an entry leaves its record) if it still holds what forge wrote. When `omp` is not on PATH, `forge sync` skips the settings and keeps track of the ones it owns.
 
 ## Built in
 
@@ -65,9 +85,9 @@ Every profile also gets forge's own layer. A profile skill with the same name re
 
 forge only changes what it owns.
 
-- **Ownership manifest.** `~/.local/state/forge/manifest.json` records the digest of every file, link and JSON key forge wrote.
-- **Conflicts are left alone.** A path that already exists and wasn't written by forge, or that changed since forge wrote it, is reported as a conflict and not touched. `forge sync --force` replaces it, after copying the previous version into `~/.local/state/forge/backups/<timestamp>/`.
-- **Removals are scoped.** A file removed from the profile is deleted only if it still holds what forge wrote. A plugin is uninstalled only if forge installed it.
+- **Ownership manifest.** `~/.local/state/forge/manifest.json` records the digest of every file, link, JSON key and omp setting forge wrote.
+- **Conflicts are left alone.** A path or omp setting that already exists and wasn't written by forge, or that changed since forge wrote it, is reported as a conflict and not touched. `forge sync --force` replaces it, after copying the previous version into `~/.local/state/forge/backups/<timestamp>/` (replaced omp settings go to `omp-settings.json` there).
+- **Removals are scoped.** A file removed from the profile is deleted only if it still holds what forge wrote. A plugin is uninstalled only if forge installed it. An omp setting is reset only if it still holds what forge wrote.
 - **Writes are atomic and fail closed.** Each write goes to a temporary file that then replaces the target. An invalid `settings.json` stops the run instead of being overwritten.
 - **Plugins go through each harness's own plugin manager.** forge never copies plugin files itself.
 

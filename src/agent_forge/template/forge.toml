@@ -1,7 +1,7 @@
 # forge profile. `forge sync` installs everything here into omp and Claude Code.
 #
-#   context.md            long background for main sessions (omp AGENTS.md, Claude CLAUDE.md)
-#   rules.md              short hard rules for every session, subagents included (omp RULES.md)
+#   context.md            long background (omp RULES.md and Claude CLAUDE.md, after rules.md)
+#   rules.md              short hard rules, placed first in both
 #   skills/<name>/        skills, linked into both harnesses
 #   rules/<name>.md       omp rules: rulebook entries or TTSR triggers (condition, astCondition, question)
 #
@@ -18,6 +18,15 @@ version = 1
 # harnesses = ["omp", "claude"]
 # status = "adopted"
 # evidence = "https://github.com/DietrichGebert/ponytail#numbers"
+
+# omp settings forge owns in ~/.omp/agent/config.yml (through `omp config`). Quote dotted keys.
+# A table owns only the entries it lists: your other modelRoles stay. This routes subagents by tier:
+#
+# [omp.settings]
+# modelRoles = { fast = "anthropic/claude-haiku-5-5:low", balanced = "anthropic/claude-sonnet-5-5:medium", frontier = "anthropic/claude-opus-5-5:high" }
+# "task.agentModelOverrides" = { scout = "@fast", sonic = "@fast", task = "@balanced", reviewer = "@frontier" }
+# "task.enableEffort" = true                                    # the main agent picks each subagent's effort
+# "task.agentMcp" = { scout = "none", sonic = "none", task = "none", reviewer = "none" }   # no MCP schemas in subagents
 
 # Top-level keys forge owns in ~/.claude/settings.json; other keys are left alone.
 [claude.settings]

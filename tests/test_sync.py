@@ -154,7 +154,9 @@ def test_rejects_two_items_for_one_address(tmp_path: Path) -> None:
 
 def test_manifest_round_trips_and_rejects_corruption(tmp_path: Path) -> None:
     path = tmp_path / "state/manifest.json"
-    manifest = Manifest({"x": Entry("json", Path("/s.json"), "k", "json:abc")}, frozenset({"omp:a@b"}))
+    manifest = Manifest(
+        {"x": Entry("json", Path("/s.json"), "k", "json:abc")}, frozenset({"omp:a@b"}), {"omp:modelRoles#fast": "json:def"}
+    )
 
     save_manifest(path, manifest)
     assert load_manifest(path) == manifest
@@ -162,6 +164,13 @@ def test_manifest_round_trips_and_rejects_corruption(tmp_path: Path) -> None:
     path.write_text(json.dumps({"version": 1, "entries": {"x": {"kind": "dir", "path": "/", "digest": "d"}}, "plugins": []}))
     with pytest.raises(SyncError, match="corrupt"):
         load_manifest(path)
+
+
+def test_manifest_written_before_omp_settings_still_loads(tmp_path: Path) -> None:
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({"version": 1, "entries": {}, "plugins": ["omp:a@b"]}))
+
+    assert load_manifest(path) == Manifest({}, frozenset({"omp:a@b"}), {})
 
 
 HOOK = {"matcher": "Bash", "hooks": [{"type": "command", "command": "/opt/forge hook claude-pre-tool-use"}]}
