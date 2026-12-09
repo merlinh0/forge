@@ -90,3 +90,12 @@ def test_missing_harness_cli_is_reported_not_silently_ignored(tmp_path: Path, fa
 
     assert [s.harness for s in result.steps] == ["omp"]
     assert result.skipped == ("claude: `claude` is not on PATH",)
+
+
+def test_ownership_is_forgotten_when_the_plugin_was_uninstalled_by_hand(tmp_path: Path, fake: FakeHarnesses) -> None:
+    write_profile(tmp_path, {})
+    first = plugins.plan(load(tmp_path), {"omp:ponytail@ponytail"}, fake.run, fake.has_cli)
+    assert first.forget == ("omp:ponytail@ponytail",) and first.steps == ()
+
+    fake.installed["omp"].add("ponytail@ponytail")  # later the user installs it themselves
+    assert plugins.plan(load(tmp_path), set(), fake.run, fake.has_cli).steps == ()

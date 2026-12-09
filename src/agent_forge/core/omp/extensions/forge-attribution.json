@@ -1,8 +1,10 @@
 {
   "commands": ["\\bgit\\b[^\\n|;&]*\\bcommit\\b", "\\bgh\\s+pr\\s+(?:create|edit)\\b"],
   "messageFileFlag": "(?:^|\\s)(?:-F|--file|--body-file)(?:=|\\s+)(\"[^\"]+\"|'[^']+'|\\S+)",
+  "lineBreak": "\\r?\\n|\\\\n",
   "attribution": [
-    "co-authored-by:[^\\n]*(?:claude|anthropic|openai|chatgpt|codex|gpt-?\\d|gemini|copilot|cursor|devin|aider|oh-my-pi)",
-    "generated (?:with|by) \\[?(?:claude|codex|cursor|copilot|gemini|chatgpt|omp|oh-my-pi)"
+    "^[\\s\"']*co-authored-by:.*(?:noreply@anthropic\\.com|@openai\\.com|cursoragent@cursor\\.com|\\+copilot@users\\.noreply\\.github\\.com|copilot-swe-agent\\[bot\\]|devin-ai-integration\\[bot\\]|@aider\\.chat|gemini-code-assist\\[bot\\])",
+    "^[\\s\"']*co-authored-by:\\s*(?:claude|chatgpt|codex|copilot|gemini|cursor|devin|aider|omp)(?:\\s+(?:opus|sonnet|haiku|code|agent|ai|cli|[0-9][\\w.-]*))*\\s*(?:<[^>\\n]*>)?[\\s\"']*$",
+    "^[\\s\"']*(?:🤖\\s*)?generated (?:with|by) \\[?(?:claude code|claude|codex|cursor|copilot|gemini|chatgpt|omp|oh-my-pi)\\b"
   ]
 }

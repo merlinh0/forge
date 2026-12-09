@@ -50,6 +50,9 @@ class Step:
 class PluginPlan:
     steps: tuple[Step, ...]
     skipped: tuple[str, ...]  # harnesses whose CLI is not on PATH, with the reason
+    # Installs forge made that are gone (uninstalled by hand): forget them, so a later install by the
+    # user is never mistaken for forge's and uninstalled.
+    forget: tuple[str, ...] = ()
 
 
 def ownership_key(harness: Harness, plugin_id: str) -> str:
@@ -77,10 +80,16 @@ def plan(profile: Profile, owned: set[str], run: Runner, has_cli: Callable[[Harn
             steps.append(Step("install", harness, plugin.id, plugin.marketplace))
         elif plugin.status == "retired" and present and key in owned:
             steps.append(Step("uninstall", harness, plugin.id, None))
+    forget: list[str] = []
     for harness, plugin_id in owned_parsed:
-        if ownership_key(harness, plugin_id) not in wanted and plugin_id in installed.get(harness, set()):
+        key = ownership_key(harness, plugin_id)
+        if harness not in installed:
+            continue  # its CLI is missing: nothing can be checked, keep the record
+        if plugin_id not in installed[harness]:
+            forget.append(key)
+        elif key not in wanted:
             steps.append(Step("uninstall", harness, plugin_id, None))
-    return PluginPlan(tuple(steps), skipped)
+    return PluginPlan(tuple(steps), skipped, tuple(forget))
 
 
 def _parse_key(key: str) -> tuple[Harness, str]:

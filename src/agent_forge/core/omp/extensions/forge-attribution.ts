@@ -18,6 +18,7 @@ type Api = { on(event: "tool_call", handler: (event: ToolEvent, ctx: { cwd: stri
 
 const COMMANDS = patterns.commands.map(p => new RegExp(p, "i"));
 const MESSAGE_FILE = new RegExp(patterns.messageFileFlag, "gi");
+const LINE_BREAK = new RegExp(patterns.lineBreak); // real newlines, and `\n` typed inside a quoted -m message
 const ATTRIBUTION = patterns.attribution.map(p => new RegExp(p, "i"));
 
 export default function forgeAttribution(pi: Api): void {
@@ -41,7 +42,7 @@ export function violation(command: string, cwd: string): string | null {
       // Not a readable file (stdin "-", a missing path): the command itself was still checked.
     }
   }
-  for (const line of texts.flatMap(text => text.split(/\r?\n/))) {
+  for (const line of texts.flatMap(text => text.split(LINE_BREAK))) {
     if (ATTRIBUTION.some(re => re.test(line))) {
       return (
         `Blocked by forge: this commit or pull request carries AI attribution ("${line.replace(/^["'\s]+|["'\s]+$/g, "").slice(0, 120)}"). ` +

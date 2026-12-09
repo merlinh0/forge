@@ -93,3 +93,12 @@ def test_doctor_repo_flags_rules_omp_does_not_load(home: Path, tmp_path: Path, c
     assert "omp does not load these" in lines
     assert ".cursor/BUGBOT.md            1 file(s)  loaded by neither harness" in lines
     assert "**/AGENTS.md                 1 file(s)  loaded by omp" in lines
+
+
+def test_failed_import_leaves_no_half_made_profile(home: Path, ctx: tuple[Context, list[str]]) -> None:
+    context, _ = ctx
+
+    assert main(["init", "--import-claude"], context) == 2
+
+    assert not (home / ".config/forge/profile").exists()
+    assert main(["init"], context) == 0

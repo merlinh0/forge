@@ -66,3 +66,8 @@ def test_rejects_invalid_profiles(tmp_path: Path, toml: str, message: str) -> No
 def test_missing_profile_points_to_init(tmp_path: Path) -> None:
     with pytest.raises(ProfileError, match="forge init"):
         load(tmp_path)
+
+
+def test_hooks_cannot_be_owned_through_claude_settings(tmp_path: Path) -> None:
+    with pytest.raises(ProfileError, match="`hooks` cannot be set here"):
+        load(write_profile(tmp_path, {"forge.toml": "version = 1\n[claude.settings]\nhooks = { Stop = [] }\n"}))

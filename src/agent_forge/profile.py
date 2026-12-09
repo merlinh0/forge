@@ -73,6 +73,9 @@ def load(root: Path) -> Profile:
     claude = _table(data.get("claude", {}), f"{manifest} [claude]")
     _only_keys(claude, {"settings"}, f"{manifest} [claude]")
     settings = _table(claude.get("settings", {}), f"{manifest} [claude.settings]")
+    if "hooks" in settings:
+        # forge adds its own entries inside `hooks`; owning the whole key would fight them on every sync.
+        raise ProfileError(f"{manifest} [claude.settings]: `hooks` cannot be set here; keep your hooks in settings.json")
 
     entries = data.get("plugin", [])
     if not isinstance(entries, list):

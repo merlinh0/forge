@@ -198,3 +198,55 @@ def test_json_entry_refuses_a_non_array_in_its_place(tmp_path: Path) -> None:
 
     with pytest.raises(SyncError, match=r"hooks\.PreToolUse is not a JSON array"):
         plan([JsonEntry(settings, ("hooks", "PreToolUse"), HOOK)], {})
+
+
+# ---------------------------------------------------------------- regressions from the pre-push review
+
+
+def test_json_write_goes_through_a_symlinked_settings_file(tmp_path: Path) -> None:
+    dotfiles = tmp_path / "dotfiles/settings.json"
+    dotfiles.parent.mkdir()
+    dotfiles.write_text(json.dumps({"model": "opus"}))
+    settings = tmp_path / "settings.json"
+    settings.symlink_to(dotfiles)
+
+    run([JsonKey(settings, "attribution", {"commit": ""})], {}, tmp_path / "bk")
+
+    assert settings.is_symlink()
+    assert json.loads(dotfiles.read_text()) == {"model": "opus", "attribution": {"commit": ""}}
+
+
+def test_forced_backup_keeps_the_original_when_one_file_has_two_conflicts(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"a": "orig-a", "b": "orig-b"}))
+
+    run([JsonKey(settings, "a", "new-a"), JsonKey(settings, "b", "new-b")], {}, tmp_path / "bk", force=True)
+
+    backup = tmp_path / "bk" / str(settings).lstrip("/")
+    assert json.loads(backup.read_text()) == {"a": "orig-a", "b": "orig-b"}
+
+
+def test_a_link_takes_over_a_directory_made_only_of_forge_files_and_back(tmp_path: Path) -> None:
+    skill_dir, mine = tmp_path / "skills/preflight", tmp_path / "profile/preflight"
+    mine.mkdir(parents=True)
+    builtin: list[Item] = [File(skill_dir / "SKILL.md", "built-in")]
+
+    owned = run(builtin, {}, tmp_path / "bk")
+    result = plan([Link(skill_dir, mine)], owned)
+    assert result.conflicts == ()
+    apply(result, owned, tmp_path / "bk", force=False)
+    assert skill_dir.readlink() == mine
+
+    mine.rmdir()  # the profile skill is removed: its link is now broken
+    run(builtin, owned, tmp_path / "bk")
+    assert (skill_dir / "SKILL.md").read_text() == "built-in"
+
+
+def test_rewriting_a_file_keeps_its_mode(tmp_path: Path) -> None:
+    target = tmp_path / "AGENTS.md"
+    owned = run([File(target, "v1")], {}, tmp_path / "bk")
+    target.chmod(0o600)
+
+    run([File(target, "v2")], owned, tmp_path / "bk")
+
+    assert target.read_text() == "v2" and target.stat().st_mode & 0o777 == 0o600

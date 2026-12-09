@@ -1,6 +1,6 @@
 // Run with: node --test tests/ts/
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -110,20 +110,48 @@ test("files outside a repository, or in one without rules, add nothing", () => {
   assert.equal(rulesToDeliver(["/definitely/not/a/repo/file.ts"], new Set(), loadRepoRules), "");
 });
 
-test("the extension returns additionalContext per session", () => {
+type Ctx = { cwd: string; sessionManager?: { getSessionId(): string } };
+type Handler = (event: { toolName: string; toolCallId?: string; input?: Record<string, unknown> }, ctx: Ctx) => unknown;
+
+function extension(): Record<string, Handler> {
+  const handlers: Record<string, Handler> = {};
+  forgeRepoRules({ on: (name, h) => (handlers[name] = h) });
+  return handlers;
+}
+
+function call(h: Record<string, Handler>, id: string, path: string, ctx: Ctx): string | undefined {
+  const event = { toolName: "read", toolCallId: id, input: { path } };
+  assert.equal(h.tool_call(event, ctx), undefined); // tool_call never adds context: it is dropped when a call fails
+  return (h.tool_result(event, ctx) as { additionalContext: string } | undefined)?.additionalContext;
+}
+
+test("rules arrive with the tool result, once per session id", () => {
   const root = repo({ ".claude/rules/typescript.md": TS_RULE });
-  let handler: ((event: { toolName: string; input?: Record<string, unknown> }, ctx: { cwd: string; sessionManager?: object }) => unknown) | undefined;
-  forgeRepoRules({ on: (_name, h) => (handler = h) });
-  assert.ok(handler);
-  const event = { toolName: "read", input: { path: "packages/web/x.tsx" } };
-  const sessionA = {};
-  const sessionB = {};
+  const h = extension();
+  const session = (id: string): Ctx => ({ cwd: root, sessionManager: { getSessionId: () => id } });
 
-  const a1 = handler(event, { cwd: root, sessionManager: sessionA }) as { additionalContext: string } | undefined;
-  const a2 = handler(event, { cwd: root, sessionManager: sessionA });
-  const b1 = handler(event, { cwd: root, sessionManager: sessionB }) as { additionalContext: string } | undefined;
+  const a1 = call(h, "1", "packages/web/x.tsx", session("a"));
+  const a2 = call(h, "2", "packages/web/x.tsx", session("a"));
+  const afterNew = call(h, "3", "packages/web/x.tsx", session("b")); // `/new` gives the same manager a new id
 
-  assert.match(a1?.additionalContext ?? "", /typescript\.md applies to packages\/web\/x\.tsx/);
+  assert.match(a1 ?? "", /typescript\.md applies to packages\/web\/x\.tsx/);
   assert.equal(a2, undefined);
-  assert.equal(b1?.additionalContext, a1?.additionalContext);
+  assert.equal(afterNew, a1);
+});
+
+test("a broken entry in .claude/rules never blocks or breaks a tool call", () => {
+  const root = repo({ ".claude/rules/typescript.md": TS_RULE });
+  symlinkSync(join(root, "missing.md"), join(root, ".claude/rules/broken.md"));
+  const h = extension();
+
+  const context = call(h, "1", "packages/api/a.ts", { cwd: root, sessionManager: { getSessionId: () => "s" } });
+
+  assert.match(context ?? "", /typescript\.md applies/);
+});
+
+test("edit in replace mode, ast_edit and lsp name their files too", () => {
+  const cwd = "/repo";
+  assert.deepEqual(touchedFiles({ toolName: "edit", input: { path: "src/a.ts", old_text: "x" } }, cwd), ["/repo/src/a.ts"]);
+  assert.deepEqual(touchedFiles({ toolName: "ast_edit", input: { paths: ["a.ts", "b/c.ts"] } }, cwd), ["/repo/a.ts", "/repo/b/c.ts"]);
+  assert.deepEqual(touchedFiles({ toolName: "lsp", input: { file: "src/d.ts", action: "hover" } }, cwd), ["/repo/src/d.ts"]);
 });

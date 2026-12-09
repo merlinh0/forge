@@ -8,6 +8,7 @@ which case the previous content is moved to a timestamped backup first.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -152,21 +153,6 @@ def plan(items: Iterable[Item], manifest: dict[str, Entry]) -> Plan:
             raise SyncError(f"{addr} is produced twice; two profile entries map to the same place")
         desired[addr] = item
 
-    for addr, item in desired.items():
-        want = entry_of(item)
-        have = current_digest(want)
-        owned = manifest.get(addr)
-        if have == want.digest:
-            if owned is None or owned.digest != want.digest:
-                changes.append(Change("record", item))
-        elif have is None:
-            changes.append(Change("create", item))
-        elif owned is not None and owned.digest == have:
-            changes.append(Change("update", item))
-        else:
-            reason = "changed since forge wrote it" if owned else "exists and was not written by forge"
-            conflicts.append(Conflict(Change("update", item), reason))
-
     for addr, owned in manifest.items():
         if addr in desired:
             continue
@@ -177,20 +163,52 @@ def plan(items: Iterable[Item], manifest: dict[str, Entry]) -> Plan:
             changes.append(Change("delete", owned))
         else:
             conflicts.append(Conflict(Change("delete", owned), "no longer in the profile, but changed since forge wrote it"))
+    # Paths that the deletions above free up, so a new item may take a directory made only of them.
+    leaving = {
+        c.subject.path
+        for c in changes
+        if c.action == "delete" and isinstance(c.subject, Entry) and c.subject.kind in ("file", "link")
+    }
+
+    for addr, item in desired.items():
+        want = entry_of(item)
+        have = current_digest(want)
+        owned = manifest.get(addr)
+        if have == want.digest:
+            if owned is None or owned.digest != want.digest:
+                changes.append(Change("record", item))
+        elif have is None or (have == "dir" and _only(item.path, leaving)):
+            changes.append(Change("create", item))
+        elif owned is not None and owned.digest == have:
+            changes.append(Change("update", item))
+        else:
+            reason = "changed since forge wrote it" if owned else "exists and was not written by forge"
+            conflicts.append(Conflict(Change("update", item), reason))
 
     return Plan(tuple(changes), tuple(conflicts))
+
+
+def _only(directory: Path, paths: set[Path]) -> bool:
+    """True when `directory` holds files or links, and every one of them is in `paths`."""
+    found = False
+    for root, dirs, files in os.walk(directory):
+        entries = [Path(root, name) for name in files] + [Path(root, d) for d in dirs if Path(root, d).is_symlink()]
+        if any(entry not in paths for entry in entries):
+            return False
+        found = found or bool(entries)
+    return found
 
 
 def apply(result: Plan, owned: dict[str, Entry], backup_dir: Path, force: bool) -> None:
     """Apply the plan, updating `owned` after each change so a failure midway still leaves it accurate.
 
-    Conflicts are skipped unless `force`; then the previous content is backed up before being replaced.
+    Deletions run first, so a path they free is empty by the time a new item takes it. Conflicts are
+    skipped unless `force`; then the previous content is backed up before being replaced.
     """
-    for change in result.changes:
-        _apply_one(change, owned, backup=None)
-    if force:
-        for conflict in result.conflicts:
-            _apply_one(conflict.change, owned, backup=backup_dir)
+    first = ("delete", "forget")
+    todo = [(c, None) for c in result.changes] + ([(c.change, backup_dir) for c in result.conflicts] if force else [])
+    for change, backup in sorted(todo, key=lambda pair: pair[0].action not in first):
+        _apply_one(change, owned, backup)
 
 
 def _apply_one(change: Change, owned: dict[str, Entry], backup: Path | None) -> None:
@@ -210,7 +228,8 @@ def _apply_one(change: Change, owned: dict[str, Entry], backup: Path | None) -> 
 def _write(item: Item) -> None:
     item.path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(item, File):
-        _replace_path(item.path)
+        if item.path.is_dir() and not item.path.is_symlink():
+            shutil.rmtree(item.path)  # planned only when forced, or when every file in it is forge's
         _atomic_write(item.path, item.content.encode())
     elif isinstance(item, Link):
         _replace_path(item.path)
@@ -230,6 +249,8 @@ def _write(item: Item) -> None:
 def _remove(entry: Entry) -> None:
     if entry.kind in ("file", "link"):
         _replace_path(entry.path)
+        with contextlib.suppress(OSError):  # leave no empty skill directory behind; keep a non-empty one
+            entry.path.parent.rmdir()
         return
     data = _read_json_object(entry.path)
     if data is None:
@@ -272,7 +293,8 @@ def _json_array(path: Path, keys: tuple[str, ...], create: bool, data: dict[str,
 
 
 def _write_json(path: Path, data: dict[str, object]) -> None:
-    _atomic_write(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+    # Through a symlink (settings kept in a dotfiles repository), not over it.
+    _atomic_write(path.resolve(), (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
 
 
 def _replace_path(path: Path) -> None:
@@ -284,9 +306,9 @@ def _replace_path(path: Path) -> None:
 
 
 def _backup(path: Path, backup_dir: Path) -> None:
-    if not (path.exists() or path.is_symlink()):
-        return
     target = backup_dir / str(path.absolute()).lstrip("/")
+    if not (path.exists() or path.is_symlink()) or target.exists() or target.is_symlink():
+        return  # nothing to save, or saved earlier in this run: the first copy is the original
     target.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         target.symlink_to(os.readlink(path))

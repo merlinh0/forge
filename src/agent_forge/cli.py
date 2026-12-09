@@ -54,7 +54,7 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
     ctx = ctx or Context(dict(os.environ), Path.home(), plugins.run_command, plugins.available, print, _forge_command())
     try:
         return args.handler(args, ctx)
-    except (ProfileError, sync.SyncError, plugins.PluginError) as e:
+    except (ProfileError, sync.SyncError, plugins.PluginError, OSError) as e:
         print(f"forge: error: {e}", file=sys.stderr)
         return 2
 
@@ -109,6 +109,8 @@ def cmd_init(args: argparse.Namespace, ctx: Context) -> int:
     target = ctx.profile_dir(args.profile)
     if target.exists() and any(target.iterdir()):
         raise ProfileError(f"{target} already exists and is not empty; nothing was changed")
+    if args.import_claude and not (ctx.homes.claude / "CLAUDE.md").is_file():
+        raise ProfileError(f"--import-claude: {ctx.homes.claude / 'CLAUDE.md'} not found; nothing was changed")
     template = importlib.resources.files("agent_forge") / "template"
     with importlib.resources.as_file(template) as source:
         shutil.copytree(source, target, dirs_exist_ok=True)
@@ -150,7 +152,7 @@ def cmd_sync(args: argparse.Namespace, ctx: Context) -> int:
 
     if args.dry_run:
         return 0
-    owned, owned_plugins = dict(manifest.entries), set(manifest.plugins)
+    owned, owned_plugins = dict(manifest.entries), set(manifest.plugins) - set(plugin_plan.forget)
     backup_dir = ctx.state_dir / "backups" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     try:
         sync.apply(files, owned, backup_dir, force=args.force)

@@ -22,6 +22,7 @@ QUOTES = "\"' \t"  # shell quoting around a message line, trimmed from the quote
 class Patterns:
     commands: tuple[re.Pattern[str], ...]
     message_file: re.Pattern[str]
+    line_break: re.Pattern[str]  # real newlines, and `\n` typed inside a quoted -m message
     attribution: tuple[re.Pattern[str], ...]
 
 
@@ -32,6 +33,7 @@ def patterns() -> Patterns:
     return Patterns(
         commands=tuple(re.compile(p, re.I) for p in cast(list[str], data["commands"])),
         message_file=re.compile(cast(str, data["messageFileFlag"]), re.I),
+        line_break=re.compile(cast(str, data["lineBreak"])),
         attribution=tuple(re.compile(p, re.I) for p in cast(list[str], data["attribution"])),
     )
 
@@ -46,7 +48,7 @@ def violation(command: str, cwd: Path) -> str | None:
         file = cwd / match.group(1).strip("\"'")
         if file.is_file():
             texts.append(file.read_text(encoding="utf-8", errors="replace"))
-    for line in (line for text in texts for line in text.splitlines()):
+    for line in (line for text in texts for line in p.line_break.split(text)):
         if any(a.search(line) for a in p.attribution):
             return (
                 f'Blocked by forge: this commit or pull request carries AI attribution ("{line.strip().strip(QUOTES)[:120]}"). '

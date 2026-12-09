@@ -16,28 +16,49 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 export type Rule = { file: string; description: string; globs: RegExp[]; body: string };
 export type RepoRules = { root: string; scoped: Rule[]; unscoped: Rule[] };
 
-type ToolEvent = { toolName: string; input?: Record<string, unknown> };
-type Context = { cwd: string; sessionManager?: object };
-type Api = { on(event: "tool_call", handler: (event: ToolEvent, ctx: Context) => unknown): void };
+type ToolEvent = { toolName: string; toolCallId?: string; input?: Record<string, unknown> };
+type Context = { cwd: string; sessionManager?: { getSessionId?(): string } };
+type Handler = (event: ToolEvent, ctx: Context) => unknown;
+type Api = { on(event: "tool_call" | "tool_result", handler: Handler): void };
 
 const RULES_DIR = join(".claude", "rules");
 const CACHE_MS = 30_000; // rules change rarely; re-read at most twice a minute
-const PATH_TOOLS: Record<string, true> = { read: true, write: true, grep: true, glob: true, ast_grep: true, ast_edit: true, lsp: true };
+const PENDING_LIMIT = 256; // calls blocked before running never reach tool_result: don't keep them forever
+const PATH_TOOLS: Record<string, true> = { read: true, write: true, edit: true, grep: true, glob: true, ast_grep: true };
 const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]+:\//; // https://, skill://, local:/ ... never a file of the repo
-const EDIT_HEADER = /^\[(.+?)#[0-9A-Fa-f]{4}\]$/gm; // `[path#TAG]` lines of the edit tool's patch
+const EDIT_HEADER = /^\[(.+?)#[0-9A-Fa-f]{4}\]$/gm; // `[path#TAG]` lines of the edit tool's hashline patch
 
 export default function forgeRepoRules(pi: Api): void {
-  const delivered = new WeakMap<object, Set<string>>();
-  const fallback = new Set<string>(); // sessions without a sessionManager share one set
+  // Keyed by session id: `/new` starts a new id, so the rules are served again in the new session.
+  const delivered = new Map<string, Set<string>>();
+  const pending = new Map<string, string[]>(); // files of each call in flight, by toolCallId
+
+  // Context returned from tool_call is dropped when the call fails; from tool_result it always arrives.
+  // So tool_call only notes the files, and tool_result delivers the rules.
   pi.on("tool_call", (event, ctx) => {
-    const key = ctx.sessionManager;
-    let seen = key ? delivered.get(key) : fallback;
-    if (!seen) {
-      seen = new Set();
-      if (key) delivered.set(key, seen);
+    try {
+      const files = touchedFiles(event, ctx.cwd);
+      if (files.length && event.toolCallId) {
+        pending.set(event.toolCallId, files);
+        if (pending.size > PENDING_LIMIT) pending.delete(pending.keys().next().value as string);
+      }
+    } catch {
+      // This extension must never block a tool call: omp blocks the call when a tool_call handler throws.
     }
-    const context = rulesToDeliver(touchedFiles(event, ctx.cwd), seen, loadRepoRules);
-    return context ? { additionalContext: context } : undefined;
+    return undefined;
+  });
+  pi.on("tool_result", (event, ctx) => {
+    try {
+      const files = (event.toolCallId && pending.get(event.toolCallId)) || touchedFiles(event, ctx.cwd);
+      if (event.toolCallId) pending.delete(event.toolCallId);
+      const session = ctx.sessionManager?.getSessionId?.() ?? "";
+      let seen = delivered.get(session);
+      if (!seen) delivered.set(session, (seen = new Set()));
+      const context = rulesToDeliver(files, seen, loadRepoRules);
+      return context ? { additionalContext: context } : undefined;
+    } catch {
+      return undefined;
+    }
   });
 }
 
@@ -46,12 +67,14 @@ export function touchedFiles(event: ToolEvent, cwd: string): string[] {
   const input = event.input ?? {};
   const raw: string[] = [];
   if (event.toolName === "edit" && typeof input.input === "string") {
-    for (const match of input.input.matchAll(EDIT_HEADER)) raw.push(match[1]);
-  } else if (PATH_TOOLS[event.toolName] && typeof input.path === "string") {
-    raw.push(...input.path.split(";"));
+    for (const match of input.input.matchAll(EDIT_HEADER)) raw.push(match[1]); // hashline mode
   }
-  return raw
-    .map(p => p.trim().replace(/^!/, ""))
+  if (PATH_TOOLS[event.toolName] && typeof input.path === "string") raw.push(...input.path.split(";")); // replace/patch modes too
+  if (event.toolName === "ast_edit") {
+    for (const p of Array.isArray(input.paths) ? input.paths : [input.path]) if (typeof p === "string") raw.push(p);
+  }
+  if (event.toolName === "lsp" && typeof input.file === "string") raw.push(input.file);
+  return [...new Set(raw.map(p => p.trim().replace(/^!/, "")))]
     .filter(p => p && !SCHEME.test(p))
     .map(p => resolve(cwd, stripSelector(p)));
 }
@@ -115,16 +138,33 @@ export function loadRepoRules(root: string): RepoRules | null {
   return rules;
 }
 
+/** Rule files under `dir`. A broken link or unreadable entry is skipped, never fatal. */
 function markdownFiles(dir: string): string[] {
-  return readdirSync(dir).flatMap(name => {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names.flatMap(name => {
     const path = join(dir, name);
-    if (statSync(path).isDirectory()) return markdownFiles(path);
+    try {
+      if (statSync(path).isDirectory()) return markdownFiles(path);
+    } catch {
+      return [];
+    }
     return name.endsWith(".md") ? [path] : [];
   });
 }
 
 function parseRules(root: string, files: string[]): RepoRules {
-  const rules = files.sort().map(file => parseRule(file, readFileSync(file, "utf8")));
+  const rules = files.sort().flatMap(file => {
+    try {
+      return [parseRule(file, readFileSync(file, "utf8"))];
+    } catch {
+      return [];
+    }
+  });
   return { root, scoped: rules.filter(r => r.globs.length), unscoped: rules.filter(r => !r.globs.length) };
 }
 
