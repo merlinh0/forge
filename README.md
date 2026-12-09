@@ -3,6 +3,17 @@
 Your agent setup, written once and applied everywhere. forge keeps one **profile**: instructions, hard rules, skills, rules and plugins. It installs that profile into [omp](https://github.com/can1357/oh-my-pi) and [Claude Code](https://code.claude.com) at the user level, so every session gets it, whatever directory it starts in and whichever model it runs.
 
 ```sh
+curl -LsSf https://raw.githubusercontent.com/merlinh0/forge/main/install.sh | sh
+```
+
+The installer installs uv if needed and the `forge` command. It then creates a profile, starting from `~/.claude/CLAUDE.md` when you have one, and applies it. With an imported `CLAUDE.md`, the original goes to forge's backups. Add `sh -s -- --all` to also install the rest of the setup forge was built with:
+
+- [agent-bridge](https://github.com/merlinh0/agent-bridge) (`--bridge`): parallel agents in Tern, driven from Claude or from Telegram.
+- Local transcription of Telegram voice notes (`--voice`, Homebrew).
+
+By hand:
+
+```sh
 uv tool install git+https://github.com/merlinh0/forge
 forge init                  # or: forge init --import-claude
 forge sync --dry-run        # preview
