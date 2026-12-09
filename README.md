@@ -13,7 +13,7 @@ forge doctor --repo .       # what each harness loads in this repository
 ## Why
 
 - **Harnesses don't share configuration.** omp never reads `~/.claude/` and Claude Code never reads `~/.omp/`. A rule written for one harness is missing from the other.
-- **omp subagents drop `AGENTS.md`.** They only keep `RULES.md`, so a rule every agent must follow has to live there.
+- **Where omp puts an instruction file changes its cost.** omp caches `RULES.md` with the start of the system prompt but places `AGENTS.md` after the cached part, so every new session pays to cache `AGENTS.md` again. Task subagents also drop `AGENTS.md`. forge puts everything in `RULES.md`.
 - **Repository rules are not loaded uniformly.** For example, omp does not load `.claude/rules/**`. `forge doctor --repo` shows these gaps.
 - **Plugins arrive one by one.** forge records each plugin's status (`trial` → `adopted` → `retired`) and the evidence behind it, so the setup changes on measurements instead of impressions.
 
@@ -22,8 +22,8 @@ forge doctor --repo .       # what each harness loads in this repository
 ```
 ~/.config/forge/profile/        (or $FORGE_PROFILE, or --profile)
   forge.toml                    plugins and owned Claude settings
-  context.md                    long background for main sessions
-  rules.md                      short hard rules for every session, subagents included
+  context.md                    long background
+  rules.md                      short hard rules, placed before the background
   skills/<name>/SKILL.md        skills
   rules/<name>.md               omp rules: rulebook entries or TTSR triggers
 ```
@@ -36,8 +36,7 @@ Where each part goes:
 
 | Profile | omp (`~/.omp/agent`) | Claude Code (`~/.claude`) |
 |---|---|---|
-| `context.md` | `AGENTS.md` (main sessions) | `CLAUDE.md`, after the rules |
-| `rules.md` | `RULES.md` (every session, subagents included) | `CLAUDE.md`, first |
+| `rules.md` + `context.md` | `RULES.md`, rules first (every session, subagents included) | `CLAUDE.md`, rules first |
 | `skills/<name>` | `skills/<name>` (symlink) | `skills/<name>` (symlink) |
 | `rules/<name>.md` | `rules/<name>.md` (symlink) | not used (omp rule format) |
 | `[[plugin]]` | `omp plugin install` | `claude plugin install` |

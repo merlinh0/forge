@@ -72,12 +72,14 @@ def _files(node: Traversable, path: PurePosixPath) -> Iterator[tuple[PurePosixPa
 
 
 def _omp(profile: Profile, home: Path) -> list[Item]:
-    # Task subagents drop AGENTS.md but keep RULES.md, so what every agent must obey goes in RULES.md.
+    # One RULES.md, hard rules first, like CLAUDE.md. omp places RULES.md before its last system-prompt
+    # cache breakpoint and AGENTS.md after it, so context in AGENTS.md is written to the prompt cache
+    # again by every new session (at twice the input price), while RULES.md is read from it. RULES.md
+    # also reaches task subagents, which drop AGENTS.md.
     items: list[Item] = []
-    if profile.context:
-        items.append(File(home / "AGENTS.md", _generated(profile.context, profile.root / "context.md")))
-    if profile.rules:
-        items.append(File(home / "RULES.md", _generated(profile.rules, profile.root / "rules.md")))
+    parts = [(text, name) for text, name in ((profile.rules, "rules.md"), (profile.context, "context.md")) if text]
+    if parts:
+        items.append(File(home / "RULES.md", _combined(profile, parts)))
     items += [Link(home / "skills" / s.name, s) for s in profile.skills]
     items += [Link(home / "rules" / r.name, r) for r in profile.omp_rules]
     return items
@@ -88,15 +90,15 @@ def _claude(profile: Profile, home: Path) -> list[Item]:
     items: list[Item] = []
     parts = [(text, name) for text, name in ((profile.rules, "rules.md"), (profile.context, "context.md")) if text]
     if parts:
-        sources = " + ".join(str(profile.root / name) for _, name in parts)
-        items.append(File(home / "CLAUDE.md", _header(sources) + "\n\n".join(text for text, _ in parts) + "\n"))
+        items.append(File(home / "CLAUDE.md", _combined(profile, parts)))
     items += [Link(home / "skills" / s.name, s) for s in profile.skills]
     items += [JsonKey(home / "settings.json", key, value) for key, value in sorted(profile.claude_settings.items())]
     return items
 
 
-def _generated(text: str, source: Path) -> str:
-    return _header(str(source)) + text + "\n"
+def _combined(profile: Profile, parts: list[tuple[str, str]]) -> str:
+    sources = " + ".join(str(profile.root / name) for _, name in parts)
+    return _header(sources) + "\n\n".join(text for text, _ in parts) + "\n"
 
 
 def _header(source: str) -> str:

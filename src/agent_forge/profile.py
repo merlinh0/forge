@@ -4,8 +4,8 @@ Layout (fixed by convention, so there is nothing to configure for the common cas
 
     <profile>/
       forge.toml            plugins and harness settings
-      context.md            long background, loaded by main sessions
-      rules.md              short hard rules, loaded by every session including subagents
+      context.md            long background
+      rules.md              short hard rules, placed before the background
       skills/<name>/SKILL.md
       rules/<name>.md       omp rules (rulebook or TTSR triggers)
 

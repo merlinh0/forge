@@ -251,7 +251,7 @@ def _print_plan(files: sync.Plan, plugin_plan: plugins.PluginPlan, ctx: Context)
 
 # --- doctor ---------------------------------------------------------------------------------------
 
-RULES_LINE_BUDGET = 60  # rules.md rides along with every request, subagents included
+RULES_LINE_BUDGET = 60  # rules.md comes first in every instruction file; past this, the hard rules get lost
 
 
 def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
@@ -261,7 +261,7 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
     for name, text in (("context.md", prof.context), ("rules.md", prof.rules)):
         ctx.out(f"  {name:<11} {len(text.splitlines()) if text else 0} lines")
     if prof.rules and len(prof.rules.splitlines()) > RULES_LINE_BUDGET:
-        warning = f"rules.md is over {RULES_LINE_BUDGET} lines and is sent with every request; move background to context.md"
+        warning = f"rules.md is over {RULES_LINE_BUDGET} lines; keep it to hard rules and move background to context.md"
         ctx.out(f"  warning: {warning}")
     ctx.out(f"  skills      {', '.join(s.name for s in prof.skills) or 'none'}")
     ctx.out(f"  omp rules   {', '.join(r.stem for r in prof.omp_rules) or 'none'}")
