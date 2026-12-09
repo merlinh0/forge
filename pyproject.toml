@@ -46,6 +46,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.pyright]
 include = ["src", "tests"]
+exclude = ["src/agent_forge/bench_template"]  # a deliberately broken fixture
 pythonVersion = "3.11"
 typeCheckingMode = "strict"
 

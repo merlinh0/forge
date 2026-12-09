@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import pytest
+from conftest import write_profile
+
+from agent_forge import bench
+from agent_forge.cli import Context, main
+from agent_forge.profile import ProfileError
+
+FIXED = (
+    "def fizzbuzz(n: int) -> str:\n"
+    '    return "FizzBuzz" if n % 15 == 0 else "Fizz" if n % 3 == 0 else "Buzz" if n % 5 == 0 else str(n)\n'
+)
+
+
+def suite_profile(tmp_path: Path, toml: str | None = None) -> Path:
+    profile = write_profile(tmp_path / "profile", {})
+    shutil.copytree(
+        Path(bench.__file__).parent / "bench_template", profile / "bench", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    if toml is not None:
+        (profile / "bench/bench.toml").write_text(toml, encoding="utf-8")
+    return profile
+
+
+class FakeOmp:
+    """Plays omp: writes a transcript with usage, and fixes the code only in the `my-setup` arm."""
+
+    def __init__(self) -> None:
+        self.argvs: list[list[str]] = []
+
+    def __call__(self, argv: Sequence[str], cwd: Path, env: Mapping[str, str], timeout: float) -> tuple[int, str]:
+        if Path(argv[0]).name != "omp":
+            return bench.run_process(argv, cwd, env, timeout)  # git and the check run for real
+        self.argvs.append(list(argv))
+        sessions = Path(argv[argv.index("--session-dir") + 1])
+        fixes = "--no-skills" not in argv
+        usage = {"input": 10, "output": 300 if fixes else 100, "cacheRead": 50, "cacheWrite": 5, "cost": {"total": 0.02}}
+        lines = [
+            {"type": "session", "cwd": str(cwd)},
+            {"type": "message", "message": {"role": "user", "content": "x"}},
+            {"type": "message", "id": "a1", "message": {"role": "assistant", "usage": usage}},
+            {"type": "model_usage", "id": "u1", "usage": {"input": 1, "output": 1, "cost": {"total": 0.001}}},
+        ]
+        (sessions / "main.jsonl").write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+        (sessions / "sub").mkdir()
+        forked_copy = {**lines[2], "message": {"role": "assistant", "usage": {**usage, "cost": {"total": 0}}}}
+        own = {"type": "message", "id": "s1", "message": {"role": "assistant", "usage": usage}}
+        (sessions / "sub/task.jsonl").write_text("\n".join(json.dumps(line) for line in (forked_copy, own)) + "\n")
+        if fixes:  # and commits it, which must not hide the change from the line count
+            (cwd / "fizzbuzz.py").write_text(FIXED, encoding="utf-8")
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@t.invalid", "-c", "commit.gpgsign=false"]
+            bench.run_process([*git, "commit", "-qam", "fix"], cwd, env, 30)
+        return 0, "done"
+
+
+def test_runs_every_arm_from_a_fresh_copy_and_records_the_outcome(tmp_path: Path) -> None:
+    suite = bench.load(suite_profile(tmp_path))
+    runs = bench.plan(suite, None, None, repeats=2)
+    fake, results_file = FakeOmp(), tmp_path / "results.jsonl"
+
+    results = bench.run(suite, runs, tmp_path / "work", results_file, {"PATH": "/usr/bin:/bin"}, fake, log=lambda _: None)
+
+    assert [(r.arm, r.repeat) for r in results] == [("bare", 1), ("my-setup", 1), ("bare", 2), ("my-setup", 2)]
+    bare, mine = results[0], results[1]
+    assert (bare.solved, mine.solved) == (False, True)
+    assert mine.cost == pytest.approx(0.041) and mine.output_tokens == 601  # main + subagent + side call
+    assert (mine.lines_added, mine.lines_removed, mine.files_changed) == (1, 7, 1)
+    assert (bare.lines_added, bare.files_changed) == (0, 0)
+    assert all("--model" in argv and argv[argv.index("--model") + 1] == suite.model for argv in fake.argvs)
+    assert len(results_file.read_text().splitlines()) == 4
+    assert bench.read_results([results_file]) == results
+
+
+def test_report_compares_with_the_first_arm(tmp_path: Path) -> None:
+    def result(arm: str, cost: float, solved: bool, omp_exit: int = 0) -> bench.Result:
+        return bench.Result("fizzbuzz", arm, 1, "m", solved, omp_exit, 10.0, cost, 1, 100, 0, 0, 4, 1, 1, "t")
+
+    results = [result("bare", 0.10, False), result("my-setup", 0.05, True), result("my-setup", 0.0, False, omp_exit=1)]
+    table = bench.report(results, ["bare", "my-setup"])
+
+    assert "| bare | 1 | 0/1 | 0.100 | 100 | 10 | 4 |" in table
+    assert "| my-setup | 1 | 1/1 | 0.050 (-50%) | 100 (+0%) | 10 (+0%) | 4 (+0%) |" in table
+    assert "Left out: my-setup #1, omp exited with 1" in table
+
+
+def test_a_timeout_stops_everything_the_command_started(tmp_path: Path) -> None:
+    code, output = bench.run_process(["sh", "-c", "sleep 30 & echo $! > child; wait"], tmp_path, {"PATH": "/usr/bin:/bin"}, 1)
+
+    assert code == bench.TIMED_OUT and "timed out" in output
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "child").read_text()), 0)
+
+
+def test_arm_env_can_extend_the_callers_path() -> None:
+    assert bench.expand_env("$HOME/bin:${PATH}", {"HOME": "/h", "PATH": "/usr/bin"}) == "/h/bin:/usr/bin"
+
+
+def test_plan_filters_and_rejects_unknown_names(tmp_path: Path) -> None:
+    suite = bench.load(suite_profile(tmp_path))
+
+    assert [a.name for _, a, _ in bench.plan(suite, None, {"bare"}, 1)] == ["bare"]
+    with pytest.raises(ProfileError, match="unknown task or arm"):
+        bench.plan(suite, {"nope"}, None, 1)
+
+
+@pytest.mark.parametrize(
+    ("toml", "message"),
+    [
+        (
+            'model = "m"\n[[arm]]\nname = "a"\n[[task]]\nname = "t"\nfixture = "tasks/fizzbuzz"\nprompt = "p"\ncheck = "c"\n',
+            "at least two",
+        ),
+        ('[[arm]]\nname = "a"\n', "model is required"),
+        ('model = "m"\nrepeats = 0\n', "repeats must be a positive number"),
+        ('model = "m"\nrepeats = 0.5\n', "repeats must be a whole number"),
+        (
+            'model = "m"\n[[arm]]\nname = "a"\n[[arm]]\nname = "b"\n'
+            '[[task]]\nname = "t"\nrepo = "."\nref = "no-such-ref"\nprompt = "p"\ncheck = "c"\n',
+            "is not a commit",
+        ),
+        (
+            'model = "m"\n[[arm]]\nname = "a"\n[[arm]]\nname = "b"\n[[task]]\nname = "t"\nprompt = "p"\ncheck = "c"\n',
+            "exactly one of fixture",
+        ),
+        ('model = "m"\n[[arm]]\nname = "a"\nomp_args = "--no-skills"\n', "omp_args must be a list"),
+    ],
+)
+def test_rejects_invalid_suites(tmp_path: Path, toml: str, message: str) -> None:
+    with pytest.raises(ProfileError, match=message):
+        bench.load(suite_profile(tmp_path, toml))
+
+
+def test_cli_init_and_dry_run(home: Path, ctx: tuple[Context, list[str]]) -> None:
+    context, out = ctx
+    main(["init"], context)
+
+    assert main(["bench", "init"], context) == 0
+    assert main(["bench", "init"], context) == 2
+    out.clear()
+    assert main(["bench", "run", "--dry-run", "--repeats", "1"], context) == 0
+
+    assert out[0] == "2 run(s) on anthropic/claude-sonnet-4-6, at most $1 and 600s each:"
+    assert out[-1] == "Spending is capped at $2 in total."
+    assert not (home / ".config/forge/profile/bench/results").exists()

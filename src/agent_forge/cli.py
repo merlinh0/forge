@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import __version__, attribution, harness, plugins, profile, repo, sync
+from . import __version__, attribution, bench, harness, plugins, profile, repo, sync
 from .harness import Homes
 from .profile import Harness, ProfileError
 
@@ -54,7 +54,7 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
     ctx = ctx or Context(dict(os.environ), Path.home(), plugins.run_command, plugins.available, print, _forge_command())
     try:
         return args.handler(args, ctx)
-    except (ProfileError, sync.SyncError, plugins.PluginError, OSError) as e:
+    except (ProfileError, sync.SyncError, plugins.PluginError, bench.BenchError, OSError) as e:
         print(f"forge: error: {e}", file=sys.stderr)
         return 2
 
@@ -65,6 +65,12 @@ def _forge_command() -> str:
     if launcher.name == "forge" and launcher.is_file():
         return shlex.quote(str(launcher))
     return shlex.join([sys.executable, "-m", "agent_forge"])
+
+
+def _at_least_one(value: str) -> int:
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"expected a whole number of at least 1, got {value!r}")
+    return int(value)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -91,6 +97,19 @@ def _parser() -> argparse.ArgumentParser:
     hook = commands.add_parser("hook", help="entry points for harness hooks (installed by sync; not for direct use)")
     hook.add_argument("event", choices=["claude-pre-tool-use"])
     hook.set_defaults(handler=cmd_hook)
+
+    bench_cmd = commands.add_parser("bench", help="measure what a tool changes: run tasks under several arms and compare")
+    bench_sub = bench_cmd.add_subparsers(dest="bench_command", required=True)
+    bench_sub.add_parser("init", help="create bench/ in the profile with a starter suite").set_defaults(handler=cmd_bench_init)
+    bench_run = bench_sub.add_parser("run", help="run the suite; it calls models and costs money, see --dry-run")
+    bench_run.add_argument("--task", action="append", help="only this task (repeatable)")
+    bench_run.add_argument("--arm", action="append", help="only this arm (repeatable)")
+    bench_run.add_argument("--repeats", type=_at_least_one, help="runs per task and arm (default: the suite's)")
+    bench_run.add_argument("--dry-run", action="store_true", help="list the runs and the spending cap, run nothing")
+    bench_run.set_defaults(handler=cmd_bench_run)
+    bench_report = bench_sub.add_parser("report", help="compare the arms of saved results (default: the latest run)")
+    bench_report.add_argument("files", nargs="*", type=Path, help="results/*.jsonl files to combine")
+    bench_report.set_defaults(handler=cmd_bench_report)
     return parser
 
 
@@ -100,6 +119,48 @@ def cmd_hook(args: argparse.Namespace, ctx: Context) -> int:
     if message:
         print(message, file=sys.stderr)
     return code
+
+
+# --- bench ----------------------------------------------------------------------------------------
+
+
+def cmd_bench_init(args: argparse.Namespace, ctx: Context) -> int:
+    target = profile.load(ctx.profile_dir(args.profile)).root / "bench"
+    if target.exists():
+        raise ProfileError(f"{target} already exists; nothing was changed")
+    template = importlib.resources.files("agent_forge") / "bench_template"
+    with importlib.resources.as_file(template) as source:
+        shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
+    ctx.out(f"Created {ctx.show(target)}: a starter suite comparing a bare agent with your setup.")
+    ctx.out("Edit bench.toml (model, arms, tasks), preview with `forge bench run --dry-run`, then `forge bench run`.")
+    return 0
+
+
+def cmd_bench_run(args: argparse.Namespace, ctx: Context) -> int:
+    suite = bench.load(profile.load(ctx.profile_dir(args.profile)).root)
+    runs = bench.plan(suite, set(args.task or []) or None, set(args.arm or []) or None, args.repeats)
+    for line in bench.describe(runs, suite):
+        ctx.out(line)
+    ctx.out(f"Spending is capped at ${len(runs) * suite.max_cost:g} in total.")
+    if args.dry_run:
+        return 0
+    now = datetime.now(UTC)
+    results_file = bench.results_path(suite, now)
+    work = ctx.state_dir / "bench" / now.strftime("%Y%m%dT%H%M%SZ")
+    results = bench.run(suite, runs, work, results_file, ctx.env, log=ctx.out)
+    ctx.out("")
+    ctx.out(bench.report(results, [a.name for a in suite.arms]))
+    ctx.out(f"\nSaved {ctx.show(results_file)}. Each run's work copy, transcripts and logs: {ctx.show(work)}.")
+    return 0
+
+
+def cmd_bench_report(args: argparse.Namespace, ctx: Context) -> int:
+    suite = bench.load(profile.load(ctx.profile_dir(args.profile)).root)
+    files = list(args.files) or sorted((suite.root / "results").glob("*.jsonl"))[-1:]
+    if not files:
+        raise bench.BenchError(f"no results in {suite.root / 'results'}; run `forge bench run` first")
+    ctx.out(bench.report(bench.read_results(files), [a.name for a in suite.arms]))
+    return 0
 
 
 # --- init -----------------------------------------------------------------------------------------

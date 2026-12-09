@@ -79,6 +79,33 @@ forge only changes what it owns.
 | `forge init [--import-claude]` | Creates a profile from the starter template. `--import-claude` starts from `~/.claude/CLAUDE.md` and `~/.claude/knowledge`. |
 | `forge sync [--dry-run] [--force]` | Installs the profile into every harness. |
 | `forge doctor [--repo PATH]` | Checks the profile, the harness CLIs and drift, and exits 1 when they are out of sync. `--repo` lists the repository's instruction files and which harness loads each one. |
+| `forge bench init \| run \| report` | Measures what a tool changes before you adopt it (below). |
+
+## Bench
+
+A plugin's own benchmark measures it on its author's tasks. `forge bench` measures it on yours, with your model and your setup, so you can decide `trial` → `adopted` from data.
+
+```sh
+forge bench init                  # bench/ in the profile: a starter suite and a fixture task
+forge bench run --dry-run         # the runs, and the spending cap they add up to
+forge bench run                   # run them; results go to bench/results/<time>.jsonl
+forge bench report                # compare arms again later, or combine result files
+```
+
+`bench/bench.toml` has three parts:
+
+- **The model**, with a spending cap and a time limit per run. Every arm uses the same model.
+- **Arms.** Each arm is a set of omp flags and environment variables. The first arm is the baseline. A tool gets an arm made of the baseline's flags plus the tool: `--skill <dir>` for a skill, `-e <file>` for an extension, `env` for a CLI wrapper.
+- **Tasks.** Each task has a fixture directory, or a `repo` and `ref` exported from git. It also has a prompt and a `check` command that exits 0 when the task is solved.
+
+Each run starts from a fresh copy of the task: its own git repository, its own session directory, the same model. forge records:
+
+- whether the check passed;
+- cost and tokens, read from the session transcripts, subagents and side calls included;
+- wall time;
+- lines changed.
+
+Runs are interleaved across arms, so a slow provider hits every arm alike. Results are appended run by run, so an interrupted bench keeps what finished. The report shows medians per arm and deltas against the baseline; a run omp could not start (a bad flag, a missing path) is left out and listed. With a few runs per arm the deltas are noisy: trust a difference only when it holds across repeats and tasks. When a tool earns its place, set its `status` to `adopted` and point `evidence` at the results file.
 
 ## Development
 

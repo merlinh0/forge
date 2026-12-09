@@ -1,0 +1,35 @@
+# forge bench: every task runs under every arm, `repeats` times, on the same model.
+# The first arm is the baseline the others are compared with. Results go to results/*.jsonl.
+model = "anthropic/claude-sonnet-4-6"  # the model you work with; the same for every arm
+max_cost = 1.0                          # USD per run (omp --max-cost)
+timeout = 600                           # seconds per run
+repeats = 3
+
+[[arm]]
+name = "bare"
+# The model and omp's tools only: no skills, rules, context files (AGENTS.md) or extensions.
+omp_args = ["--no-skills", "--no-rules", "--no-context-files", "--no-extensions"]
+
+[[arm]]
+name = "my-setup"
+# Your installed setup, unchanged.
+omp_args = []
+
+# To trial a tool, add an arm with the flags of the arm you compare it with, plus the tool:
+#   omp_args = ["--skill", "~/path/to/tool/skills/its-skill"]   a skill, on top of your setup
+#   omp_args = ["-e", "~/path/to/extension.ts"]                 an omp extension
+#   env = { PATH = "$HOME/path/to/tool/bin:$PATH" }             a CLI wrapper ($NAME is read from your environment)
+
+[[task]]
+name = "fizzbuzz"
+fixture = "tasks/fizzbuzz"  # copied into a fresh git repository for every run
+prompt = "The tests in this repository fail. Fix the code so they pass, without changing the tests."
+check = "python3 -m unittest -q"  # exit code 0 means solved
+
+# A task taken from a real repository, exported at a commit:
+# [[task]]
+# name = "csv-export"
+# repo = "~/code/my-app"
+# ref = "a1b2c3d"
+# prompt = "Add a CSV export to the reports page, with a test."
+# check = "npm ci && npm test"
