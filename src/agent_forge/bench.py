@@ -40,6 +40,7 @@ from .profile import ProfileError
 TIMED_OUT = 124  # the exit code recorded when a run hits the bench's own time limit
 MAX_COST_EXIT = 3  # omp -p exits 3 when --max-cost stops it
 GRACE_SECONDS = 60  # omp gets --max-time; the bench kills it only after this much longer
+SETUP_SECONDS = 900  # a task's setup command, such as installing dependencies
 
 Process = Callable[[Sequence[str], Path, Mapping[str, str], float], tuple[int, str]]  # argv, cwd, env, timeout → code, output
 
@@ -78,6 +79,7 @@ class Task:
     name: str
     prompt: str
     check: str  # shell command run in the work copy after the agent; exit 0 = solved
+    setup: str | None  # shell command run in the fresh copy before the agent (dependencies)
     fixture: Path | None  # directory copied into the run
     repo: Path | None  # or: a git repository exported at `ref`
     ref: str
@@ -156,8 +158,8 @@ def _arm(table: dict[str, object], where: str) -> Arm:
 
 
 def _task(table: dict[str, object], root: Path, where: str) -> Task:
-    _keys(table, {"name", "prompt", "check", "fixture", "repo", "ref"}, where)
-    prompt, check, fixture, repo = (table.get(k) for k in ("prompt", "check", "fixture", "repo"))
+    _keys(table, {"name", "prompt", "check", "setup", "fixture", "repo", "ref"}, where)
+    prompt, check, setup, fixture, repo = (table.get(k) for k in ("prompt", "check", "setup", "fixture", "repo"))
     if not isinstance(prompt, str) or not isinstance(check, str) or not prompt.strip() or not check.strip():
         raise ProfileError(f"{where}: prompt and check are required")
     if (fixture is None) == (repo is None) or not isinstance(fixture or repo, str):
@@ -169,13 +171,15 @@ def _task(table: dict[str, object], root: Path, where: str) -> Task:
     ref = table.get("ref", "HEAD")
     if not isinstance(ref, str):
         raise ProfileError(f"{where}: ref must be a string")
+    if setup is not None and not isinstance(setup, str):
+        raise ProfileError(f"{where}: setup must be a shell command")
     if repo_path:
         # Checked now, so a typo stops `--dry-run` rather than a bench that has already spent money.
         found = subprocess.run(["git", "-C", str(repo_path), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
                                capture_output=True, check=False)  # fmt: skip
         if found.returncode != 0:
             raise ProfileError(f"{where}: {ref!r} is not a commit of the git repository {repo_path}")
-    return Task(_name(table, where), prompt, check, fixture_path, repo_path, ref)
+    return Task(_name(table, where), prompt, check, setup or None, fixture_path, repo_path, ref)
 
 
 def _name(table: dict[str, object], where: str) -> str:
@@ -309,6 +313,10 @@ def _materialise(task: Task, work: Path, process: Process) -> str:
                 tar.extractall(work, filter="data")
         except tarfile.TarError as e:
             raise BenchError(f"task {task.name}: cannot unpack {task.ref}: {e}") from e
+    if task.setup:  # before the start commit, so what it creates is not counted as the agent's change
+        code, output = process(["sh", "-c", task.setup], work, os.environ, SETUP_SECONDS)
+        if code != 0:
+            raise BenchError(f"task {task.name}: setup failed ({code}): {output.strip()[-500:]}")
     # The user's global git config must not sign, hook or rename the bench's own commit.
     git = ["git", "-c", "user.name=forge-bench", "-c", "user.email=bench@forge.invalid", "-c", "commit.gpgsign=false"]
     output = ""

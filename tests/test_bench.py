@@ -149,3 +149,29 @@ def test_cli_init_and_dry_run(home: Path, ctx: tuple[Context, list[str]]) -> Non
     assert out[0] == "2 run(s) on anthropic/claude-sonnet-4-6, at most $1 and 600s each:"
     assert out[-1] == "Spending is capped at $2 in total."
     assert not (home / ".config/forge/profile/bench/results").exists()
+
+
+def test_a_repo_task_is_exported_at_its_ref_and_set_up_before_the_start_commit(tmp_path: Path) -> None:
+    repo, env = tmp_path / "app", {"PATH": "/usr/bin:/bin"}
+    repo.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t.invalid", "-c", "commit.gpgsign=false"]
+    bench.run_process([*git, "init", "-q"], repo, env, 30)
+    for version in ("v1", "v2"):  # the task starts at v1, one commit behind
+        (repo / "a.txt").write_text(version)
+        bench.run_process([*git, "add", "a.txt"], repo, env, 30)
+        bench.run_process([*git, "commit", "-qm", version], repo, env, 30)
+    toml = (
+        'model = "m"\n[[arm]]\nname = "a"\n[[arm]]\nname = "b"\n'
+        f'[[task]]\nname = "t"\nrepo = "{repo}"\nref = "HEAD~1"\nprompt = "p"\n'
+        'setup = "echo installed > deps.txt"\ncheck = "grep -q installed deps.txt && grep -q v1 a.txt"\n'
+    )
+    suite = bench.load(suite_profile(tmp_path, toml))
+
+    def omp_does_nothing(argv: Sequence[str], cwd: Path, env: Mapping[str, str], timeout: float) -> tuple[int, str]:
+        return (0, "") if Path(argv[0]).name == "omp" else bench.run_process(argv, cwd, env, timeout)
+
+    [result] = bench.run(
+        suite, bench.plan(suite, None, {"a"}, 1), tmp_path / "w", tmp_path / "r.jsonl", env, omp_does_nothing, log=lambda _: None
+    )
+
+    assert result.solved and (result.lines_added, result.files_changed) == (0, 0)  # the setup's file is not the agent's

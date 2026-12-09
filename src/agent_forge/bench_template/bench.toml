@@ -26,10 +26,12 @@ fixture = "tasks/fizzbuzz"  # copied into a fresh git repository for every run
 prompt = "The tests in this repository fail. Fix the code so they pass, without changing the tests."
 check = "python3 -m unittest -q"  # exit code 0 means solved
 
-# A task taken from a real repository, exported at a commit:
+# A real bug, replayed from the commit before its fix. The check runs the test written with the fix,
+# which the agent never sees; setup links your checkout's dependencies instead of installing them.
 # [[task]]
-# name = "csv-export"
+# name = "token-crash"
 # repo = "~/code/my-app"
-# ref = "a1b2c3d"
-# prompt = "Add a CSV export to the reports page, with a test."
-# check = "npm ci && npm test"
+# ref = "a1b2c3d^"                                  # the fix commit's parent
+# setup = "ln -s ~/code/my-app/node_modules node_modules"
+# prompt = "Bug: the token endpoint answers HTTP 500 (duplicate key). Find the cause and fix it, with a test."
+# check = "git -C ~/code/my-app show a1b2c3d:src/token.test.ts > src/token.test.ts && npx jest src/token.test.ts"
