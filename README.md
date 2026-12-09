@@ -43,6 +43,18 @@ Where each part goes:
 | `[[plugin]]` | `omp plugin install` | `claude plugin install` |
 | `[claude.settings]` | | top-level keys of `settings.json` |
 
+## Built in
+
+Every profile also gets forge's own layer. A profile skill with the same name replaces a built-in skill.
+
+- **`preflight` skill (omp and Claude Code).** Before a push or a pull request, it reviews your change the way Cursor Bugbot, CodeRabbit or an AI reviewer will, and fixes what they would flag. In order:
+  1. Scope the diff and propose a split when it is too big.
+  2. Run the gate CI runs.
+  3. Run the repository's own local reviewer.
+  4. Review in a fresh context, with the repository's rules and a checklist of the classes that produce most real findings.
+  5. Fix each confirmed finding with a test, and loop until no High or Medium finding remains.
+- **Repository rules for omp.** omp does not load `.claude/rules/**`. The `forge-repo-rules` extension fills the gap. When a session reads or writes a file matching a rule's `paths`, the extension serves that rule's full text, once per session. Rules without `paths` are listed in a one-time index instead of being inlined, because some repositories carry 100 KB of them.
+
 ## Safety
 
 forge only changes what it owns.
@@ -68,6 +80,7 @@ uv sync --group dev
 uv run ruff check src tests && uv run ruff format --check src tests
 uv run pyright
 uv run pytest -q
+node --test tests/ts/*.test.ts      # the omp extension (Node 22+, built-ins only)
 ```
 
 There are no runtime dependencies. The tests are hermetic: every home, state and profile directory is injected.

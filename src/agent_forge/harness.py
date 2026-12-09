@@ -2,13 +2,20 @@
 
 Both harnesses read these locations in every session, whatever directory it starts in; that is
 what makes the profile apply everywhere.
+
+forge also ships a built-in layer (`core/`), installed for every profile:
+  core/skills/<name>/**   → both harnesses' skills/<name>/ (a profile skill of the same name replaces it)
+  core/omp/**             → omp's agent directory (e.g. extensions/)
+  core/claude/**          → Claude Code's configuration directory
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import importlib.resources
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from importlib.resources.abc import Traversable
+from pathlib import Path, PurePosixPath
 
 from .profile import Profile
 from .sync import File, Item, JsonKey, Link
@@ -28,7 +35,29 @@ class Homes:
 
 
 def desired(profile: Profile, homes: Homes) -> list[Item]:
-    return [*_omp(profile, homes.omp), *_claude(profile, homes.claude)]
+    return [*_omp(profile, homes.omp), *_claude(profile, homes.claude), *_core(profile, homes)]
+
+
+def _core(profile: Profile, homes: Homes) -> list[Item]:
+    overridden = {s.name for s in profile.skills}
+    items: list[Item] = []
+    for path, text in _files(importlib.resources.files("agent_forge") / "core", PurePosixPath()):
+        top, rest = path.parts[0], PurePosixPath(*path.parts[1:])
+        if top == "skills" and path.parts[1] not in overridden:
+            items += [File(homes.omp / path, text), File(homes.claude / path, text)]
+        elif top in ("omp", "claude"):
+            items.append(File((homes.omp if top == "omp" else homes.claude) / rest, text))
+    return items
+
+
+def _files(node: Traversable, path: PurePosixPath) -> Iterator[tuple[PurePosixPath, str]]:
+    for child in sorted(node.iterdir(), key=lambda c: c.name):
+        if child.name.startswith((".", "__")):
+            continue
+        if child.is_dir():
+            yield from _files(child, path / child.name)
+        else:
+            yield path / child.name, child.read_text(encoding="utf-8")
 
 
 def _omp(profile: Profile, home: Path) -> list[Item]:
