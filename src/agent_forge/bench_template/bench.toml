@@ -35,3 +35,4 @@ check = "python3 -m unittest -q"  # exit code 0 means solved
 # setup = "ln -s ~/code/my-app/node_modules node_modules"
 # prompt = "Bug: the token endpoint answers HTTP 500 (duplicate key). Find the cause and fix it, with a test."
 # check = "git -C ~/code/my-app show a1b2c3d:src/token.test.ts > src/token.test.ts && npx jest src/token.test.ts"
+# checks = { lint = "git diff --cached --name-only $FORGE_BENCH_START -- '*.ts' | xargs npx eslint --max-warnings 0" }

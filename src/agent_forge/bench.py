@@ -30,17 +30,18 @@ import tarfile
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 from .profile import ProfileError
 
-TIMED_OUT = 124  # the exit code recorded when a run hits the bench's own time limit
+TIMED_OUT = 124  # the exit code recorded when a run hits the time limit (omp's --max-time or the bench's own)
 MAX_COST_EXIT = 3  # omp -p exits 3 when --max-cost stops it
 GRACE_SECONDS = 60  # omp gets --max-time; the bench kills it only after this much longer
 SETUP_SECONDS = 900  # a task's setup command, such as installing dependencies
+CHECK_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 Process = Callable[[Sequence[str], Path, Mapping[str, str], float], tuple[int, str]]  # argv, cwd, env, timeout → code, output
 
@@ -80,6 +81,7 @@ class Task:
     prompt: str
     check: str  # shell command run in the work copy after the agent; exit 0 = solved
     setup: str | None  # shell command run in the fresh copy before the agent (dependencies)
+    checks: dict[str, str]  # name -> shell command: quality bars reported beside `solved` (lint, repository rules)
     fixture: Path | None  # directory copied into the run
     repo: Path | None  # or: a git repository exported at `ref`
     ref: str
@@ -114,6 +116,7 @@ class Result:
     lines_removed: int
     files_changed: int
     started_at: str
+    checks: dict[str, bool] = field(default_factory=dict[str, bool])  # name -> passed; absent from older results
 
 
 # --- configuration ----------------------------------------------------------------------------
@@ -158,8 +161,14 @@ def _arm(table: dict[str, object], where: str) -> Arm:
 
 
 def _task(table: dict[str, object], root: Path, where: str) -> Task:
-    _keys(table, {"name", "prompt", "check", "setup", "fixture", "repo", "ref"}, where)
+    _keys(table, {"name", "prompt", "check", "checks", "setup", "fixture", "repo", "ref"}, where)
     prompt, check, setup, fixture, repo = (table.get(k) for k in ("prompt", "check", "setup", "fixture", "repo"))
+    checks = table.get("checks", {})
+    if not isinstance(checks, dict) or not all(
+        isinstance(k, str) and CHECK_NAME.fullmatch(k) and isinstance(v, str) and v.strip()
+        for k, v in cast(dict[object, object], checks).items()
+    ):
+        raise ProfileError(f"{where}: checks must map names (letters, digits, - or _) to shell commands")
     if not isinstance(prompt, str) or not isinstance(check, str) or not prompt.strip() or not check.strip():
         raise ProfileError(f"{where}: prompt and check are required")
     if (fixture is None) == (repo is None) or not isinstance(fixture or repo, str):
@@ -179,7 +188,9 @@ def _task(table: dict[str, object], root: Path, where: str) -> Task:
                                capture_output=True, check=False)  # fmt: skip
         if found.returncode != 0:
             raise ProfileError(f"{where}: {ref!r} is not a commit of the git repository {repo_path}")
-    return Task(_name(table, where), prompt, check, setup or None, fixture_path, repo_path, ref)
+    return Task(
+        _name(table, where), prompt, check, setup or None, dict(cast(dict[str, str], checks)), fixture_path, repo_path, ref
+    )
 
 
 def _name(table: dict[str, object], where: str) -> str:
@@ -266,9 +277,16 @@ def _run_one(
     omp_exit, output = process(argv, work, {**env, **arm_env}, suite.timeout + GRACE_SECONDS)
     (run_dir / "omp.log").write_text(output, encoding="utf-8")
     seconds = time.monotonic() - clock
+    if omp_exit != 0 and seconds >= suite.timeout:  # omp's --max-time stopped it (omp exits 1): a timeout, not a failed start
+        omp_exit = TIMED_OUT
     added, removed, files = _diff_stat(work, start, process)  # before the check, which may write files of its own
     check_exit, check_output = process(["sh", "-c", task.check], work, env, suite.timeout)
     (run_dir / "check.log").write_text(check_output, encoding="utf-8")
+    passed: dict[str, bool] = {}
+    for name, command in task.checks.items():  # FORGE_BENCH_START: the start commit, to find what the agent changed
+        code, output = process(["sh", "-c", command], work, {**env, "FORGE_BENCH_START": start}, suite.timeout)
+        (run_dir / f"check-{name}.log").write_text(output, encoding="utf-8")
+        passed[name] = code == 0
     usage = _usage(sessions)
     return Result(
         task=task.name,
@@ -287,6 +305,7 @@ def _run_one(
         lines_removed=removed,
         files_changed=files,
         started_at=started,
+        checks=passed,
     )
 
 
@@ -431,9 +450,11 @@ def report(results: Sequence[Result], arm_order: Sequence[str]) -> str:
         failed = [r for r in rows if not ran(r)]
         rows = [r for r in rows if ran(r)]  # a run omp could not start measures nothing
         baseline = {m: _median(rows, arms[0], m) for m, _, _ in METRICS}
+        check_names = list(dict.fromkeys(name for r in rows for name in r.checks))
         out.append(f"### {task}\n")
-        out.append("| arm | runs | solved | " + " | ".join(label for _, label, _ in METRICS) + " |")
-        out.append("|---|---|---|" + "---|" * len(METRICS))
+        labels = [label for _, label, _ in METRICS] + check_names
+        out.append("| arm | runs | solved | " + " | ".join(labels) + " |")
+        out.append("|---|---|---|" + "---|" * len(labels))
         for arm in arms:
             mine = [r for r in rows if r.arm == arm]
             cells: list[str] = []
@@ -442,6 +463,9 @@ def report(results: Sequence[Result], arm_order: Sequence[str]) -> str:
                 delta = "" if arm == arms[0] or not baseline[metric] else f" ({(value / baseline[metric] - 1) * 100:+.0f}%)"
                 cells.append(f"{value:.3f}{delta}" if metric == "cost" else f"{value:.0f}{delta}")
             solved = sum(r.solved for r in mine)
+            for name in check_names:
+                ran_check = [r for r in mine if name in r.checks]
+                cells.append(f"{sum(r.checks[name] for r in ran_check)}/{len(ran_check)}")
             out.append(f"| {arm} | {len(mine)} | {solved}/{len(mine)} | " + " | ".join(cells) + " |")
         out.extend(f"\nLeft out: {r.arm} #{r.repeat}, omp exited with {r.omp_exit} (see its omp.log)." for r in failed)
         out.append("")

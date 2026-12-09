@@ -115,11 +115,12 @@ forge bench report                # compare arms again later, or combine result 
 
 - **The model**, with a spending cap and a time limit per run. Every arm uses the same model.
 - **Arms.** Each arm is a set of omp flags and environment variables. The first arm is the baseline. A tool gets an arm made of the baseline's flags plus the tool: `--skill <dir>` for a skill, `-e <file>` for an extension, `env` for a CLI wrapper.
-- **Tasks.** Each task has a fixture directory, or a `repo` and `ref` exported from git. It also has a prompt, an optional `setup` command run before the agent (dependencies), and a `check` command that exits 0 when the task is solved. The most telling tasks are your own past bugs: start at the fix commit's parent, and let the check run the test written with the fix, which the agent never sees.
+- **Tasks.** Each task has a fixture directory, or a `repo` and `ref` exported from git. It also has a prompt, an optional `setup` command run before the agent (dependencies), and a `check` command that exits 0 when the task is solved. The most telling tasks are your own past bugs: start at the fix commit's parent, and let the check run the test written with the fix, which the agent never sees. To measure an AI reviewer's catch, start at the commit it reviewed, hand the agent that diff, and check with the test written for the reviewer's finding.
+- **Checks** (optional). Named commands, such as your repository's lint or rule scans, that measure the quality of a solution beside whether it works: `checks = { lint = "...", rules = "..." }`. They see the start commit in `$FORGE_BENCH_START`, and the agent's change staged in the index.
 
 Each run starts from a fresh copy of the task: its own git repository, its own session directory, the same model. forge records:
 
-- whether the check passed;
+- whether the check passed, and each named check;
 - cost and tokens, read from the session transcripts, subagents and side calls included;
 - wall time;
 - lines changed.

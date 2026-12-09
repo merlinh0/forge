@@ -175,3 +175,57 @@ def test_a_repo_task_is_exported_at_its_ref_and_set_up_before_the_start_commit(t
     )
 
     assert result.solved and (result.lines_added, result.files_changed) == (0, 0)  # the setup's file is not the agent's
+
+
+def test_named_checks_are_recorded_per_run_and_reported_as_pass_rates(tmp_path: Path) -> None:
+    toml = (
+        'model = "m"\n[[arm]]\nname = "bare"\nomp_args = ["--no-skills"]\n[[arm]]\nname = "my-setup"\n'
+        '[[task]]\nname = "fizzbuzz"\nfixture = "tasks/fizzbuzz"\nprompt = "p"\ncheck = "python3 -m unittest -q"\n'
+        # Sees only the agent's change: the start commit comes in FORGE_BENCH_START.
+        'checks = { touched = "git diff --quiet $FORGE_BENCH_START -- fizzbuzz.py && exit 1 || exit 0", always = "true" }\n'
+    )
+    suite = bench.load(suite_profile(tmp_path, toml))
+    results = bench.run(
+        suite,
+        bench.plan(suite, None, None, 1),
+        tmp_path / "w",
+        tmp_path / "r.jsonl",
+        {"PATH": "/usr/bin:/bin"},
+        FakeOmp(),
+        log=lambda _: None,
+    )
+
+    assert [r.checks for r in results] == [{"touched": False, "always": True}, {"touched": True, "always": True}]
+    assert bench.read_results([tmp_path / "r.jsonl"]) == results
+    table = bench.report(results, ["bare", "my-setup"])
+    assert "| arm | runs | solved | cost $ | output tokens | time s | lines added | touched | always |" in table
+    assert table.count("| 0/1 | 1/1 |") == 1 and table.count("| 1/1 | 1/1 |") == 1
+
+
+def test_results_written_before_checks_existed_still_load(tmp_path: Path) -> None:
+    old = {"task": "t", "arm": "a", "repeat": 1, "model": "m", "solved": True, "omp_exit": 0, "seconds": 1.0, "cost": 0.1,
+           "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0, "lines_added": 1,
+           "lines_removed": 0, "files_changed": 1, "started_at": "t"}  # fmt: skip
+    (tmp_path / "old.jsonl").write_text(json.dumps(old) + "\n")
+
+    assert bench.read_results([tmp_path / "old.jsonl"])[0].checks == {}
+
+
+def test_a_run_stopped_by_omps_deadline_counts_as_timed_out_not_as_a_failed_start(tmp_path: Path) -> None:
+    suite = bench.load(suite_profile(tmp_path, None))
+    suite = bench.Suite(suite.root, suite.model, suite.max_cost, 0.0, 1, suite.arms, suite.tasks)  # any run reaches the limit
+
+    def omp_deadline(argv: Sequence[str], cwd: Path, env: Mapping[str, str], timeout: float) -> tuple[int, str]:
+        return (1, "Deadline exceeded") if Path(argv[0]).name == "omp" else bench.run_process(argv, cwd, env, timeout)
+
+    [result] = bench.run(
+        suite,
+        bench.plan(suite, None, {"bare"}, 1),
+        tmp_path / "w",
+        tmp_path / "r.jsonl",
+        {"PATH": "/usr/bin:/bin"},
+        omp_deadline,
+        log=lambda _: None,
+    )
+
+    assert result.omp_exit == bench.TIMED_OUT and bench.ran(result)
