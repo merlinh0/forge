@@ -18,7 +18,7 @@ from importlib.resources.abc import Traversable
 from pathlib import Path, PurePosixPath
 
 from .profile import Profile
-from .sync import File, Item, JsonKey, Link
+from .sync import File, Item, JsonEntry, JsonKey, Link
 
 
 @dataclass(frozen=True)
@@ -34,19 +34,30 @@ class Homes:
         )
 
 
-def desired(profile: Profile, homes: Homes) -> list[Item]:
-    return [*_omp(profile, homes.omp), *_claude(profile, homes.claude), *_core(profile, homes)]
+def desired(profile: Profile, homes: Homes, forge_command: str) -> list[Item]:
+    """Everything forge installs. `forge_command` is how hooks call back into this forge (absolute path)."""
+    return [*_omp(profile, homes.omp), *_claude(profile, homes.claude), *_core(profile, homes, forge_command)]
 
 
-def _core(profile: Profile, homes: Homes) -> list[Item]:
-    overridden = {s.name for s in profile.skills}
+def _core(profile: Profile, homes: Homes, forge_command: str) -> list[Item]:
+    # A profile skill or omp rule with the same name replaces the built-in one.
+    own_skills = {s.name for s in profile.skills}
+    own_rules = {r.name for r in profile.omp_rules}
     items: list[Item] = []
     for path, text in _files(importlib.resources.files("agent_forge") / "core", PurePosixPath()):
         top, rest = path.parts[0], PurePosixPath(*path.parts[1:])
-        if top == "skills" and path.parts[1] not in overridden:
+        if top == "skills" and path.parts[1] not in own_skills:
             items += [File(homes.omp / path, text), File(homes.claude / path, text)]
-        elif top in ("omp", "claude"):
-            items.append(File((homes.omp if top == "omp" else homes.claude) / rest, text))
+        elif top == "omp" and not (rest.parts[0] == "rules" and rest.name in own_rules):
+            items.append(File(homes.omp / rest, text))
+        elif top == "claude":
+            items.append(File(homes.claude / rest, text))
+    # Claude Code runs hooks from settings.json; forge owns this one entry, not the user's other hooks.
+    attribution_hook = {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": f"{forge_command} hook claude-pre-tool-use", "timeout": 10}],
+    }
+    items.append(JsonEntry(homes.claude / "settings.json", ("hooks", "PreToolUse"), attribution_hook))
     return items
 
 

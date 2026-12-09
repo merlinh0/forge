@@ -53,7 +53,14 @@ Every profile also gets forge's own layer. A profile skill with the same name re
   3. Run the repository's own local reviewer.
   4. Review in a fresh context, with the repository's rules and a checklist of the classes that produce most real findings.
   5. Fix each confirmed finding with a test, and loop until no High or Medium finding remains.
+- **`learn` skill (omp and Claude Code).** It turns one review finding into a guard against its whole class: a lint rule or test in the repository, an omp TTSR rule in your profile, or a checklist line. It proves each rule with `omp ttsr test` before installing it.
 - **Repository rules for omp.** omp does not load `.claude/rules/**`. The `forge-repo-rules` extension fills the gap. When a session reads or writes a file matching a rule's `paths`, the extension serves that rule's full text, once per session. Rules without `paths` are listed in a one-time index instead of being inlined, because some repositories carry 100 KB of them.
+- **TTSR rules for omp.** These interrupt the model while it writes the mistake:
+  - `no-swallowed-errors`: `.catch(() => {})` and empty `catch` blocks;
+  - `no-double-cast`: `as unknown as`.
+
+  A profile rule with the same name replaces a built-in rule.
+- **No AI attribution.** A `git commit` or `gh pr create|edit` whose message carries `Co-authored-by: <an AI>` or a "Generated with …" footer is refused, and the agent retries without it. omp enforces this with the `forge-attribution` extension, Claude Code with a `PreToolUse` hook (`forge hook claude-pre-tool-use`). The two share one pattern file and one set of test cases. Message files passed with `-F`, `--file` or `--body-file` are checked too. Commits made outside a shell command, such as omp's own commit tool, are not covered.
 
 ## Safety
 

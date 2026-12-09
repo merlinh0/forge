@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, cast, overload
 
 MANIFEST_VERSION = 1
 
@@ -46,8 +46,21 @@ class JsonKey:
     value: object
 
 
-Item = File | Link | JsonKey
-Kind = Literal["file", "link", "json"]
+@dataclass(frozen=True)
+class JsonEntry:
+    """One element of a JSON array reached through object keys (e.g. hooks.PreToolUse).
+
+    forge adds or removes exactly this element and never touches the array's other elements, so
+    entries the user or other tools put there stay as they are.
+    """
+
+    path: Path
+    keys: tuple[str, ...]
+    value: object
+
+
+Item = File | Link | JsonKey | JsonEntry
+Kind = Literal["file", "link", "json", "jsonentry"]
 
 
 @dataclass(frozen=True)
@@ -91,6 +104,10 @@ class Plan:
 
 
 def address(item: Item | Entry) -> str:
+    if isinstance(item, JsonEntry):
+        return f"{item.path}#{'/'.join(item.keys)}[{_json_digest(item.value)[5:17]}]"
+    if isinstance(item, Entry) and item.kind == "jsonentry":
+        return f"{item.path}#{item.key}[{item.digest[5:17]}]"
     key = item.key if isinstance(item, (JsonKey, Entry)) else None
     return f"{item.path}#{key}" if key is not None else str(item.path)
 
@@ -100,14 +117,23 @@ def entry_of(item: Item) -> Entry:
         return Entry("file", item.path, None, _file_digest(item.content.encode()))
     if isinstance(item, Link):
         return Entry("link", item.path, None, f"link:{item.target}")
+    if isinstance(item, JsonEntry):
+        return Entry("jsonentry", item.path, "/".join(item.keys), _json_digest(item.value))
     return Entry("json", item.path, item.key, _json_digest(item.value))
 
 
-def current_digest(kind: Kind, path: Path, key: str | None) -> str | None:
-    """Digest of what is on disk now, comparable with Entry.digest; None when absent."""
-    if kind == "json":
+def current_digest(entry: Entry) -> str | None:
+    """Digest of what is on disk now at the entry's address, comparable with Entry.digest; None when absent.
+
+    A JSON array element has no identity besides its value, so it is either present (same digest) or absent.
+    """
+    path, key = entry.path, entry.key
+    if entry.kind == "json":
         data = _read_json_object(path)
         return _json_digest(data[key]) if data is not None and key in data else None
+    if entry.kind == "jsonentry":
+        elements = _json_array(path, tuple((key or "").split("/")), create=False)
+        return entry.digest if any(_json_digest(e) == entry.digest for e in elements or []) else None
     if path.is_symlink():
         return f"link:{os.readlink(path)}"
     if path.is_file():
@@ -128,7 +154,7 @@ def plan(items: Iterable[Item], manifest: dict[str, Entry]) -> Plan:
 
     for addr, item in desired.items():
         want = entry_of(item)
-        have = current_digest(want.kind, want.path, want.key)
+        have = current_digest(want)
         owned = manifest.get(addr)
         if have == want.digest:
             if owned is None or owned.digest != want.digest:
@@ -144,7 +170,7 @@ def plan(items: Iterable[Item], manifest: dict[str, Entry]) -> Plan:
     for addr, owned in manifest.items():
         if addr in desired:
             continue
-        have = current_digest(owned.kind, owned.path, owned.key)
+        have = current_digest(owned)
         if have is None:
             changes.append(Change("forget", owned))
         elif have == owned.digest:
@@ -189,20 +215,64 @@ def _write(item: Item) -> None:
     elif isinstance(item, Link):
         _replace_path(item.path)
         item.path.symlink_to(item.target)
-    else:
+    elif isinstance(item, JsonKey):
         data = _read_json_object(item.path) or {}
         data[item.key] = item.value
-        _atomic_write(item.path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+        _write_json(item.path, data)
+    else:
+        data = _read_json_object(item.path) or {}
+        elements = _json_array(item.path, item.keys, create=True, data=data)
+        if item.value not in elements:
+            elements.append(item.value)
+        _write_json(item.path, data)
 
 
 def _remove(entry: Entry) -> None:
-    if entry.kind != "json":
+    if entry.kind in ("file", "link"):
         _replace_path(entry.path)
         return
     data = _read_json_object(entry.path)
-    if data is not None and entry.key in data:
+    if data is None:
+        return
+    if entry.kind == "json" and entry.key in data:
         del data[entry.key]
-        _atomic_write(entry.path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+    elif entry.kind == "jsonentry":
+        elements = _json_array(entry.path, tuple((entry.key or "").split("/")), create=False, data=data)
+        if elements is not None:
+            elements[:] = [e for e in elements if _json_digest(e) != entry.digest]
+    _write_json(entry.path, data)
+
+
+@overload
+def _json_array(path: Path, keys: tuple[str, ...], create: Literal[True], data: dict[str, object]) -> list[object]: ...
+@overload
+def _json_array(
+    path: Path, keys: tuple[str, ...], create: Literal[False], data: dict[str, object] | None = None
+) -> list[object] | None: ...
+def _json_array(path: Path, keys: tuple[str, ...], create: bool, data: dict[str, object] | None = None) -> list[object] | None:
+    """The array at `keys` inside the JSON object (read from `path` unless given); None when absent and not created."""
+    current = data if data is not None else _read_json_object(path)
+    if current is None:
+        return None
+    for i, key in enumerate(keys):
+        last = i == len(keys) - 1
+        if key not in current:
+            if not create:
+                return None
+            current[key] = [] if last else {}
+        child = current[key]
+        if last:
+            if not isinstance(child, list):
+                raise SyncError(f"{path}: {'.'.join(keys)} is not a JSON array; forge will not rewrite it")
+            return cast(list[object], child)
+        if not isinstance(child, dict):
+            raise SyncError(f"{path}: {'.'.join(keys[: i + 1])} is not a JSON object; forge will not rewrite it")
+        current = cast(dict[str, object], child)
+    raise SyncError(f"{path}: no keys given for a JSON array entry")
+
+
+def _write_json(path: Path, data: dict[str, object]) -> None:
+    _atomic_write(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
 
 
 def _replace_path(path: Path) -> None:
@@ -300,6 +370,6 @@ def save_manifest(path: Path, manifest: Manifest) -> None:
 
 
 def _kind(value: object) -> Kind:
-    if value in ("file", "link", "json"):
+    if value in ("file", "link", "json", "jsonentry"):
         return value
     raise KeyError(f"unknown entry kind {value!r}")

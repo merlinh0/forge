@@ -5,7 +5,20 @@ from pathlib import Path
 
 import pytest
 
-from agent_forge.sync import Entry, File, Item, JsonKey, Link, Manifest, SyncError, apply, load_manifest, plan, save_manifest
+from agent_forge.sync import (
+    Entry,
+    File,
+    Item,
+    JsonEntry,
+    JsonKey,
+    Link,
+    Manifest,
+    SyncError,
+    apply,
+    load_manifest,
+    plan,
+    save_manifest,
+)
 
 
 def run(items: list[Item], owned: dict[str, Entry], backups: Path, force: bool = False) -> dict[str, Entry]:
@@ -149,3 +162,39 @@ def test_manifest_round_trips_and_rejects_corruption(tmp_path: Path) -> None:
     path.write_text(json.dumps({"version": 1, "entries": {"x": {"kind": "dir", "path": "/", "digest": "d"}}, "plugins": []}))
     with pytest.raises(SyncError, match="corrupt"):
         load_manifest(path)
+
+
+HOOK = {"matcher": "Bash", "hooks": [{"type": "command", "command": "/opt/forge hook claude-pre-tool-use"}]}
+
+
+def test_json_entry_joins_the_users_array_and_leaves_with_only_itself(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    theirs = {"matcher": "", "hooks": [{"type": "http", "url": "http://localhost:7842/event"}]}
+    settings.write_text(json.dumps({"model": "opus", "hooks": {"PreToolUse": [theirs], "Stop": [theirs]}}))
+    entry = JsonEntry(settings, ("hooks", "PreToolUse"), HOOK)
+
+    owned = run([entry], {}, tmp_path / "bk")
+    assert json.loads(settings.read_text())["hooks"]["PreToolUse"] == [theirs, HOOK]
+    assert plan([entry], owned).changes == ()
+
+    run([], owned, tmp_path / "bk")
+    assert json.loads(settings.read_text()) == {"model": "opus", "hooks": {"PreToolUse": [theirs], "Stop": [theirs]}}
+
+
+def test_json_entry_creates_missing_keys_and_replaces_a_changed_value(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    old = JsonEntry(settings, ("hooks", "PreToolUse"), HOOK)
+    new = JsonEntry(settings, ("hooks", "PreToolUse"), {**HOOK, "matcher": "Bash|Write"})
+
+    owned = run([old], {}, tmp_path / "bk")
+    run([new], owned, tmp_path / "bk")
+
+    assert json.loads(settings.read_text()) == {"hooks": {"PreToolUse": [new.value]}}
+
+
+def test_json_entry_refuses_a_non_array_in_its_place(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": {"oops": True}}}))
+
+    with pytest.raises(SyncError, match=r"hooks\.PreToolUse is not a JSON array"):
+        plan([JsonEntry(settings, ("hooks", "PreToolUse"), HOOK)], {})

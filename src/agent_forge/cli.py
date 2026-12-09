@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.resources
 import os
+import shlex
 import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -12,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import __version__, harness, plugins, profile, repo, sync
+from . import __version__, attribution, harness, plugins, profile, repo, sync
 from .harness import Homes
 from .profile import Harness, ProfileError
 
@@ -26,6 +27,7 @@ class Context:
     run: plugins.Runner
     has_cli: Callable[[Harness], bool]
     out: Callable[[str], None]
+    forge_command: str  # how installed hooks call this forge back: an absolute path, shell-quoted
 
     @property
     def homes(self) -> Homes:
@@ -49,12 +51,20 @@ class Context:
 
 def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
     args = _parser().parse_args(argv)
-    ctx = ctx or Context(dict(os.environ), Path.home(), plugins.run_command, plugins.available, print)
+    ctx = ctx or Context(dict(os.environ), Path.home(), plugins.run_command, plugins.available, print, _forge_command())
     try:
         return args.handler(args, ctx)
     except (ProfileError, sync.SyncError, plugins.PluginError) as e:
         print(f"forge: error: {e}", file=sys.stderr)
         return 2
+
+
+def _forge_command() -> str:
+    """This installation, by absolute path, so hooks keep working whatever PATH the harness has."""
+    launcher = Path(sys.argv[0]).absolute()
+    if launcher.name == "forge" and launcher.is_file():
+        return shlex.quote(str(launcher))
+    return shlex.join([sys.executable, "-m", "agent_forge"])
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -77,7 +87,19 @@ def _parser() -> argparse.ArgumentParser:
     doctor = commands.add_parser("doctor", help="check the profile, the harnesses and drift; exit 1 when out of sync")
     doctor.add_argument("--repo", type=Path, help="also list which of this repository's instruction files each harness loads")
     doctor.set_defaults(handler=cmd_doctor)
+
+    hook = commands.add_parser("hook", help="entry points for harness hooks (installed by sync; not for direct use)")
+    hook.add_argument("event", choices=["claude-pre-tool-use"])
+    hook.set_defaults(handler=cmd_hook)
     return parser
+
+
+def cmd_hook(args: argparse.Namespace, ctx: Context) -> int:
+    """Claude Code PreToolUse: refuse commits and pull requests that carry AI attribution."""
+    code, message = attribution.claude_pre_tool_use(sys.stdin.read())
+    if message:
+        print(message, file=sys.stderr)
+    return code
 
 
 # --- init -----------------------------------------------------------------------------------------
@@ -122,7 +144,7 @@ def cmd_sync(args: argparse.Namespace, ctx: Context) -> int:
     prof = profile.load(ctx.profile_dir(args.profile))
     manifest_path = ctx.state_dir / "manifest.json"
     manifest = sync.load_manifest(manifest_path)
-    files = sync.plan(harness.desired(prof, ctx.homes), manifest.entries)
+    files = sync.plan(harness.desired(prof, ctx.homes, ctx.forge_command), manifest.entries)
     plugin_plan = plugins.plan(prof, set(manifest.plugins), ctx.run, ctx.has_cli)
     _print_plan(files, plugin_plan, ctx)
 
@@ -190,7 +212,7 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
         ctx.out(f"harness  {name:<6} {'found' if found else 'NOT on PATH'}")
 
     manifest = sync.load_manifest(ctx.state_dir / "manifest.json")
-    files = sync.plan(harness.desired(prof, ctx.homes), manifest.entries)
+    files = sync.plan(harness.desired(prof, ctx.homes, ctx.forge_command), manifest.entries)
     plugin_plan = plugins.plan(prof, set(manifest.plugins), ctx.run, ctx.has_cli)
     drift = bool(files.pending or files.conflicts or plugin_plan.steps)
     ok &= not drift

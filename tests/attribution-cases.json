@@ -1,0 +1,55 @@
+[
+  {
+    "name": "commit trailer for Claude",
+    "command": "git commit -m \"feat: export\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\"",
+    "blocked": true
+  },
+  {
+    "name": "plain commit",
+    "command": "git commit -m 'fix(api): keep the cursor on wrapped lines'",
+    "blocked": false
+  },
+  {
+    "name": "human co-author",
+    "command": "git commit -m \"feat: z\n\nCo-authored-by: Jane Doe <jane@example.com>\"",
+    "blocked": false
+  },
+  {
+    "name": "PR body footer",
+    "command": "gh pr create --title t --body \"## Summary\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\"",
+    "blocked": true
+  },
+  {
+    "name": "heredoc message with a Codex trailer",
+    "command": "git -C repo commit -F - <<'EOF'\nfeat: a\n\nCo-Authored-By: Codex <codex@openai.com>\nEOF",
+    "blocked": true
+  },
+  {
+    "name": "message file",
+    "command": "git commit -F msg.txt",
+    "files": { "msg.txt": "feat: a\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n" },
+    "blocked": true
+  },
+  {
+    "name": "PR body file",
+    "command": "gh pr edit 12 --body-file 'body.md'",
+    "files": { "body.md": "## Summary\nDone.\n\nGenerated with Codex" },
+    "blocked": true
+  },
+  {
+    "name": "clean message file",
+    "command": "git commit --file=msg.txt",
+    "files": { "msg.txt": "docs: explain the profile\n" },
+    "blocked": false
+  },
+  {
+    "name": "not a commit",
+    "command": "echo 'Co-authored-by: Claude' > notes.txt",
+    "blocked": false
+  },
+  {
+    "name": "searching history is not committing",
+    "command": "git log --format=%B | grep -i 'co-authored-by: claude'",
+    "blocked": false
+  }
+]

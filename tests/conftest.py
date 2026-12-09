@@ -10,6 +10,8 @@ from agent_forge.cli import Context
 from agent_forge.plugins import PluginError
 from agent_forge.profile import Harness
 
+FORGE = "/opt/forge/bin/forge"
+
 
 def write_profile(root: Path, files: dict[str, str]) -> Path:
     for name, text in {"forge.toml": "version = 1\n", **files}.items():
@@ -81,4 +83,4 @@ def home(tmp_path: Path) -> Path:
 @pytest.fixture
 def ctx(home: Path, fake: FakeHarnesses) -> tuple[Context, list[str]]:
     lines: list[str] = []
-    return Context(env={}, home=home, run=fake.run, has_cli=fake.has_cli, out=lines.append), lines
+    return Context(env={}, home=home, run=fake.run, has_cli=fake.has_cli, out=lines.append, forge_command=FORGE), lines

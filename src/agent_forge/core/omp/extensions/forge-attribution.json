@@ -1,0 +1,8 @@
+{
+  "commands": ["\\bgit\\b[^\\n|;&]*\\bcommit\\b", "\\bgh\\s+pr\\s+(?:create|edit)\\b"],
+  "messageFileFlag": "(?:^|\\s)(?:-F|--file|--body-file)(?:=|\\s+)(\"[^\"]+\"|'[^']+'|\\S+)",
+  "attribution": [
+    "co-authored-by:[^\\n]*(?:claude|anthropic|openai|chatgpt|codex|gpt-?\\d|gemini|copilot|cursor|devin|aider|oh-my-pi)",
+    "generated (?:with|by) \\[?(?:claude|codex|cursor|copilot|gemini|chatgpt|omp|oh-my-pi)"
+  ]
+}
