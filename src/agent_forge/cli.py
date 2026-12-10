@@ -12,11 +12,11 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from . import __version__, attribution, bench, harness, omp_settings, outcomes, plugins, profile, repo, sync
+from . import __version__, attribution, bench, checklist, harness, omp_settings, outcomes, plugins, profile, repo, sync
 from .harness import Homes
 from .profile import Harness, ProfileError
 
@@ -33,6 +33,7 @@ class Context:
     forge_command: str  # how installed hooks call this forge back: an absolute path, shell-quoted
     spawn: outcomes.Spawn = outcomes.spawn  # how `forge outcomes` runs gh and git
     sleep: Callable[[float], None] = time.sleep  # between retries of a transient GitHub error
+    cwd: Path = field(default_factory=Path.cwd)  # the repository `forge checklist match --base` reads
 
     @property
     def homes(self) -> Homes:
@@ -86,6 +87,12 @@ def _at_least_one(value: str) -> int:
     return int(value)
 
 
+def _repo_name(value: str) -> str:
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", value):
+        raise argparse.ArgumentTypeError(f"expected owner/name, got {value!r}")
+    return value
+
+
 def _suite_name(value: str) -> str:
     if not bench.SUITE_NAME.fullmatch(value):
         raise argparse.ArgumentTypeError(f"use letters, digits, '-' and '_' only, got {value!r}")
@@ -126,6 +133,24 @@ def _parser() -> argparse.ArgumentParser:
     hook.add_argument("event", choices=["claude-pre-tool-use"])
     hook.set_defaults(handler=cmd_hook)
 
+    checklist_cmd = commands.add_parser("checklist", help="the review checklist (checklist.yml in the profile)")
+    checklist_sub = checklist_cmd.add_subparsers(dest="checklist_command", required=True)
+    match = checklist_sub.add_parser("match", help="the items whose trigger matches a change, for a reviewer to focus on")
+    source = match.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--diff", metavar="FILE", help="a unified diff to read; '-' is stdin. Text before the first file header is ignored"
+    )
+    source.add_argument(
+        "--base",
+        metavar="REF",
+        help="the current repository's changes since it left REF: commits, uncommitted edits and untracked files",
+    )
+    match.add_argument(
+        "--repo", type=_repo_name, metavar="OWNER/NAME", help="the repository (default: read from the origin remote)"
+    )
+    match.add_argument("--format", choices=["md", "json"], default="md", help="md for a reviewer (default), json for scripts")
+    match.set_defaults(handler=cmd_checklist_match)
+
     bench_cmd = commands.add_parser("bench", help="measure what a tool changes: run tasks under several arms and compare")
     bench_sub = bench_cmd.add_subparsers(dest="bench_command", required=True)
     bench_sub.add_parser("init", help="create bench/ in the profile with a starter suite").set_defaults(handler=cmd_bench_init)
@@ -163,6 +188,26 @@ def cmd_hook(args: argparse.Namespace, ctx: Context) -> int:
     if message:
         print(message, file=sys.stderr)
     return code
+
+
+# --- checklist ------------------------------------------------------------------------------------
+
+
+def cmd_checklist_match(args: argparse.Namespace, ctx: Context) -> int:
+    items = checklist.load(ctx.profile_dir(args.profile) / checklist.FILE)
+    if args.diff is None:
+        change, source = checklist.git_change(args.base, ctx.cwd), f"the changes since {args.base}"
+    else:
+        text = (
+            sys.stdin.read() if args.diff == "-" else Path(args.diff).expanduser().read_text(encoding="utf-8", errors="replace")
+        )
+        change, source = checklist.parse_diff(text), "the diff"
+    if not change.paths:  # an unreadable diff or a wrong base must not look like "nothing matches"
+        raise checklist.ChecklistError(f"no changed file in {source}")
+    repo = args.repo or checklist.detect_repo(ctx.cwd)
+    render = checklist.render_json if args.format == "json" else checklist.render_md
+    ctx.out(render(checklist.match(items, change, repo), change, len(items), repo))
+    return 0
 
 
 # --- bench ----------------------------------------------------------------------------------------
@@ -342,6 +387,7 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
     ctx.out(f"  skills      {', '.join(s.name for s in prof.skills) or 'none'}")
     ctx.out(f"  omp rules   {', '.join(r.stem for r in prof.omp_rules) or 'none'}")
     ctx.out(f"  omp config  {', '.join(prof.omp_settings) or 'none'}")
+    ok &= _print_checklist(prof.root, ctx)
     for status in profile.STATUSES:
         ids = [p.id for p in prof.plugins if p.status == status]
         ctx.out(f"  {status:<11} {', '.join(ids) or 'none'}")
@@ -362,6 +408,22 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
     if args.repo:
         _print_repo_audit(args.repo.expanduser().resolve(), ctx)
     return 0 if ok else 1
+
+
+def _print_checklist(root: Path, ctx: Context) -> bool:
+    path = root / checklist.FILE
+    if not path.is_file():
+        ctx.out(f"  {'checklist':<11} none")
+        return True
+    try:
+        items = checklist.load(path)
+    except checklist.ChecklistError as e:
+        ctx.out(f"  {'checklist':<11} INVALID: {e}")
+        return False
+    ctx.out(f"  {'checklist':<11} {len(items)} items")
+    if dead := [i.id for i in items if not i.has_trigger]:
+        ctx.out(f"  warning: no trigger, so it never matches: {', '.join(dead)}")
+    return True
 
 
 def _print_repo_audit(root: Path, ctx: Context) -> None:

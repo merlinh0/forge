@@ -35,6 +35,7 @@ forge doctor --repo .       # what each harness loads in this repository
   forge.toml                    plugins, owned Claude settings and owned omp settings
   context.md                    long background
   rules.md                      short hard rules, placed before the background
+  checklist.yml                 review rules with triggers, read by `forge checklist match` (not installed anywhere)
   skills/<name>/SKILL.md        skills
   rules/<name>.md               omp rules: rulebook entries or TTSR triggers
 ```
@@ -108,7 +109,8 @@ forge only changes what it owns.
 |---|---|
 | `forge init [--import-claude]` | Creates a profile from the starter template. `--import-claude` starts from `~/.claude/CLAUDE.md` and `~/.claude/knowledge`. |
 | `forge sync [--dry-run] [--force]` | Installs the profile into every harness. |
-| `forge doctor [--repo PATH]` | Checks the profile, the harness CLIs and drift, and exits 1 when they are out of sync. `--repo` lists the repository's instruction files and which harness loads each one. |
+| `forge doctor [--repo PATH]` | Checks the profile (`checklist.yml` included), the harness CLIs and drift, and exits 1 when they are out of sync. `--repo` lists the repository's instruction files and which harness loads each one. |
+| `forge checklist match (--diff FILE \| --base REF) [--repo OWNER/NAME] [--format md\|json]` | Prints the checklist items whose trigger matches a change (below). |
 | `forge bench init \| run \| report` | Measures what a tool changes before you adopt it (below). |
 | `forge outcomes [--since DAY] [--until DAY] [--format md\|json]` | Reports how often merged PRs needed a fix, and which PR introduced each fixed bug (below). |
 
@@ -171,6 +173,40 @@ A fix is attributed with the method of the review eval: `git blame` at the fix's
 A fix that could not be attributed is a gap, never a zero: the report lists its repository with the reason and the exit code is 1; the report is still printed. Any other failure stops the run with GitHub's status and body, after a transient error (a 5xx, a timeout, a rate limit) was retried three times.
 
 forge reuses a clone from `clones` when its `origin` is the repository, and otherwise keeps a bare clone in `~/.local/state/forge/outcomes/repos/`. A shallow clone is never blamed in: git blames every line older than its boundary on the boundary commit. forge passes over it, takes the next clone listed or its own full clone, and says which in the report's notes (`## Notes`, or `notes` in JSON). It fetches a clone only when a fix's commit is missing, as the account that merged there. The search is cut into half-month queries so that none reaches GitHub's 1000-result cap, and the run fails if one would.
+
+## Review checklist
+
+`checklist.yml` in the profile keeps review rules as data. Each item says when it applies and what to verify, so a reviewer reads the few items that match a change instead of every rule you own. forge matches with plain code: no model decides which item applies.
+
+```yaml
+version: 1
+items:
+  - id: paginate-or-flag-truncation        # kebab-case, unique
+    title: Every limit paginates or flags truncation
+    trigger:                               # an item with no paths and no diff never matches
+      paths: ["**/route.ts", "**/cron/**"] # globs on the changed files
+      diff: ['\.limit\(', 'LIMIT \d+']     # Python regexes, each searched in every added line
+      repos: ["acme/shop"]                 # optional: only in these repositories (owner/name)
+    check: Every .limit() paginates to the end, or reads limit+1 and flags the truncation.
+    evidence: ["acme/shop#465"]            # at least one pull request or incident behind it
+    enforcement: prose                     # prose | lint | test | hook: where it is enforced today
+    guard: no-unbounded-limit              # optional: the lint rule, test or hook
+```
+
+An item applies when any glob matches a changed file or any regex matches an added line, and the repository is listed when `repos` is. In a glob, `*` and `?` stay inside one path segment, a whole `**` segment spans directories, and `{a,b}` and `[abc]` work (`[id]` is a character class, so a Next.js directory `[id]` is written `\[id\]`, in single quotes). A glob without `/` matches the file name at any depth (`*.sql`); one with `/` matches the whole path from the repository root (`packages/*/src/**`). A regex sees one added line at a time, never removed or unchanged lines.
+
+```sh
+forge checklist match --base origin/main                 # this repository's changes since it left origin/main
+gh pr diff 123 | forge checklist match --diff - --repo acme/shop
+forge checklist match --diff change.diff --format json   # for scripts
+```
+
+- `--base REF` reads the changes since the branch left `REF` (`git merge-base`): commits, uncommitted edits to tracked files, and untracked files (binary or over 1 MB: their path only).
+- `--diff FILE` reads a git-style unified diff, `-` for stdin. Text before the first file header, such as a commit message, is ignored.
+- Without `--repo`, forge reads `owner/name` from the `origin` remote. When it is unknown, items restricted by `repos` are kept and marked as such.
+- A diff with no changed file is an error, so a wrong base or an unreadable diff never looks like "nothing matches".
+
+forge has no dependencies, so it reads a small subset of YAML itself: block mappings and sequences, plain, `'single'` and `"double"` quoted values, `[a, b]` lists (over several lines too), `|` and `>` blocks, and comments. Anything else, such as anchors, tags, `{a: b}` mappings, tabs or a quoted string spanning lines, is refused with its line number instead of guessed at. Write regexes in single quotes: in double quotes `\.` is not a valid YAML escape. A plain value may hold `: `, which strict YAML parsers reject; quote such values if another tool reads the file. `forge doctor` loads the file and reports an invalid one, and items that can never match.
 
 ## Development
 
