@@ -1,0 +1,38 @@
+# forge: notes for coding agents
+
+What forge is and how it is used: [README.md](README.md). This file covers working on the code.
+
+## Layout
+
+| Path | What it holds |
+|---|---|
+| `src/agent_forge/profile.py` | Loads and validates a profile (`forge.toml`, `context.md`, `rules.md`, `skills/`, `rules/`). |
+| `src/agent_forge/harness.py` | What a profile becomes in each harness (omp `~/.omp/agent`, Claude Code `~/.claude`), plus the core layer. |
+| `src/agent_forge/sync.py` | Plan then apply, with an ownership manifest: forge only changes or deletes what it wrote; anything else is a conflict. |
+| `src/agent_forge/plugins.py`, `omp_settings.py` | Plugins and omp settings, changed only through the harness's own CLI (`omp plugin`, `claude plugin`, `omp config`). |
+| `src/agent_forge/bench.py`, `bench_template/` | `forge bench`: tasks × arms, costs read from omp transcripts, named quality checks. |
+| `src/agent_forge/core/` | The layer every profile gets: skills `preflight` and `learn`, omp extensions (repository rules, AI-attribution guard), omp rules. |
+| `src/agent_forge/template/` | What `forge init` writes. |
+| `install.sh` | The one-line installer. |
+| `tests/`, `tests/ts/` | Python tests (hermetic: every home, state and profile directory is injected), and Node tests for the omp extensions. |
+
+## Gate
+
+Run all of it after your last edit:
+
+```sh
+uv run --no-sync ruff format src tests && uv run --no-sync ruff check src tests
+uv run --no-sync pyright
+uv run --no-sync pytest -q
+node --test tests/ts/*.test.ts
+```
+
+CI runs the same on Ubuntu and macOS, Python 3.11 and 3.13. A macOS job is sometimes cancelled by the runner, not by a failure: rerun the failed jobs before investigating.
+
+## Conventions
+
+- No runtime dependencies. Pyright is strict.
+- Never touch the real home in tests or while developing: no `forge sync` against `~`, no edit of `~/.config/forge/profile`, unless the user asks.
+- Comments say why, not what. Docstrings are one line unless a contract needs more.
+- User-visible behaviour changes update README.md in the same commit.
+- Commits carry no AI attribution (the core layer blocks it).
