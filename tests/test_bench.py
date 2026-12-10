@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -229,3 +230,51 @@ def test_a_run_stopped_by_omps_deadline_counts_as_timed_out_not_as_a_failed_star
     )
 
     assert result.omp_exit == bench.TIMED_OUT and bench.ran(result)
+
+
+def test_named_suite_loads_its_own_file_and_keeps_results_apart(tmp_path: Path) -> None:
+    profile = suite_profile(tmp_path)
+    shutil.copy(profile / "bench/bench.toml", profile / "bench/review.toml")
+    default, review = bench.load(profile), bench.load(profile, "review")
+    now = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+    assert (default.name, review.name) == ("bench", "review")
+    assert bench.results_path(default, now) == profile / "bench/results/20260102T030405Z.jsonl"
+    assert bench.results_path(review, now) == profile / "bench/results/review/20260102T030405Z.jsonl"
+    assert bench.work_dir(review, tmp_path / "state", now) == tmp_path / "state/bench/review/20260102T030405Z"
+    assert bench.work_dir(default, tmp_path / "state", now) == tmp_path / "state/bench/20260102T030405Z"
+
+
+def test_suite_name_is_validated_and_missing_suite_names_its_file(tmp_path: Path) -> None:
+    profile = suite_profile(tmp_path)
+    for bad in ("../x", "a/b", "", "a b"):
+        with pytest.raises(ProfileError, match="suite name"):
+            bench.load(profile, bad)
+    with pytest.raises(ProfileError, match=r"bench/nope\.toml not found"):
+        bench.load(profile, "nope")
+
+
+def test_cli_report_defaults_to_the_latest_file_of_its_own_suite(home: Path, ctx: tuple[Context, list[str]]) -> None:
+    context, out = ctx
+    main(["init"], context)
+    main(["bench", "init"], context)
+    bench_dir = home / ".config/forge/profile/bench"
+    shutil.copy(bench_dir / "bench.toml", bench_dir / "review.toml")
+    row = bench.Result("fizzbuzz", "bare", 1, "m", True, 0, 10.0, 0.1, 1, 100, 0, 0, 4, 1, 1, "t")
+
+    def save(path: Path, task: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**row.__dict__, "task": task}) + "\n", encoding="utf-8")
+
+    save(bench_dir / "results/20260101T000000Z.jsonl", "main-task")
+    save(bench_dir / "results/review/20260101T000000Z.jsonl", "old-review")
+    save(bench_dir / "results/review/20260102T000000Z.jsonl", "new-review")
+    out.clear()
+
+    assert main(["bench", "report", "--suite", "review"], context) == 0
+    assert "new-review" in out[0] and "old-review" not in out[0] and "main-task" not in out[0]
+    out.clear()
+    assert main(["bench", "report"], context) == 0
+    assert "main-task" in out[0] and "review" not in out[0]
+    with pytest.raises(SystemExit):
+        main(["bench", "report", "--suite", "a/b"], context)

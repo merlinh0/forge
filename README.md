@@ -120,9 +120,10 @@ forge bench init                  # bench/ in the profile: a starter suite and a
 forge bench run --dry-run         # the runs, and the spending cap they add up to
 forge bench run                   # run them; results go to bench/results/<time>.jsonl
 forge bench report                # compare arms again later, or combine result files
+forge bench run --suite review    # another suite: bench/review.toml, results in bench/results/review/
 ```
 
-`bench/bench.toml` has three parts:
+`bench/bench.toml` has three parts (a profile can hold more suites, `bench/<name>.toml`, chosen with `--suite <name>` on `run` and `report`; each keeps its own results, so `report` never mixes them):
 
 - **The model**, with a spending cap and a time limit per run. Every arm uses the same model.
 - **Arms.** Each arm is a set of omp flags and environment variables. The first arm is the baseline. A tool gets an arm made of the baseline's flags plus the tool: `--skill <dir>` for a skill, `-e <file>` for an extension, `env` for a CLI wrapper.

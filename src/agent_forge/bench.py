@@ -10,9 +10,9 @@ transcripts, subagents and side calls included), wall time, and lines changed. `
 compares each arm with the first one.
 
 Layout, in the profile:
-    bench/bench.toml          model, budgets, arms, tasks
+    bench/<suite>.toml        model, budgets, arms, tasks (`bench.toml` unless `--suite NAME`)
     bench/tasks/<name>/       fixtures copied into each run (or a `repo` + `ref` to export from git)
-    bench/results/*.jsonl     one line per run
+    bench/results/*.jsonl     one line per run (`bench/results/<suite>/` for a named suite)
 """
 
 from __future__ import annotations
@@ -87,6 +87,10 @@ class Task:
     ref: str
 
 
+DEFAULT_SUITE = "bench"
+SUITE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
 @dataclass(frozen=True)
 class Suite:
     root: Path
@@ -96,6 +100,7 @@ class Suite:
     repeats: int
     arms: tuple[Arm, ...]
     tasks: tuple[Task, ...]
+    name: str = DEFAULT_SUITE
 
 
 @dataclass(frozen=True)
@@ -122,11 +127,14 @@ class Result:
 # --- configuration ----------------------------------------------------------------------------
 
 
-def load(profile_root: Path) -> Suite:
+def load(profile_root: Path, name: str = DEFAULT_SUITE) -> Suite:
+    if not SUITE_NAME.fullmatch(name):
+        raise ProfileError(f"suite name {name!r}: use letters, digits, '-' and '_' only")
     root = profile_root / "bench"
-    path = root / "bench.toml"
+    path = root / f"{name}.toml"
     if not path.is_file():
-        raise ProfileError(f"{path} not found; run `forge bench init` to create a suite")
+        hint = "run `forge bench init` to create a suite" if name == DEFAULT_SUITE else "create it next to the other suites"
+        raise ProfileError(f"{path} not found; {hint}")
     try:
         data = cast(dict[str, object], tomllib.loads(path.read_text(encoding="utf-8")))
     except tomllib.TOMLDecodeError as e:
@@ -147,7 +155,7 @@ def load(profile_root: Path) -> Suite:
     for kind, names in (("arm", [a.name for a in arms]), ("task", [t.name for t in tasks])):
         if len(set(names)) != len(names):
             raise ProfileError(f"{path}: two {kind}s share a name")
-    return Suite(root, model, max_cost, timeout, int(repeats), arms, tasks)
+    return Suite(root, model, max_cost, timeout, int(repeats), arms, tasks, name)
 
 
 def _arm(table: dict[str, object], where: str) -> Arm:
@@ -481,8 +489,18 @@ def _median(rows: Sequence[Result], arm: str, metric: str) -> float:
     return statistics.median(values) if values else 0.0
 
 
+def results_dir(suite: Suite) -> Path:
+    """Named suites keep their results apart, so `report` never mixes suites."""
+    return suite.root / "results" if suite.name == DEFAULT_SUITE else suite.root / "results" / suite.name
+
+
 def results_path(suite: Suite, now: datetime) -> Path:
-    return suite.root / "results" / f"{now.strftime('%Y%m%dT%H%M%SZ')}.jsonl"
+    return results_dir(suite) / f"{now.strftime('%Y%m%dT%H%M%SZ')}.jsonl"
+
+
+def work_dir(suite: Suite, state_dir: Path, now: datetime) -> Path:
+    base = state_dir / "bench"
+    return (base if suite.name == DEFAULT_SUITE else base / suite.name) / now.strftime("%Y%m%dT%H%M%SZ")
 
 
 def describe(runs: list[tuple[Task, Arm, int]], suite: Suite) -> list[str]:

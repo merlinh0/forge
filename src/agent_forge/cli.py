@@ -73,6 +73,12 @@ def _at_least_one(value: str) -> int:
     return int(value)
 
 
+def _suite_name(value: str) -> str:
+    if not bench.SUITE_NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"use letters, digits, '-' and '_' only, got {value!r}")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="forge", description="One profile of agent instructions, skills and plugins, synced into omp and Claude Code."
@@ -102,12 +108,18 @@ def _parser() -> argparse.ArgumentParser:
     bench_sub = bench_cmd.add_subparsers(dest="bench_command", required=True)
     bench_sub.add_parser("init", help="create bench/ in the profile with a starter suite").set_defaults(handler=cmd_bench_init)
     bench_run = bench_sub.add_parser("run", help="run the suite; it calls models and costs money, see --dry-run")
+    bench_run.add_argument(
+        "--suite", type=_suite_name, default=bench.DEFAULT_SUITE, help="suite file bench/NAME.toml (default: bench)"
+    )
     bench_run.add_argument("--task", action="append", help="only this task (repeatable)")
     bench_run.add_argument("--arm", action="append", help="only this arm (repeatable)")
     bench_run.add_argument("--repeats", type=_at_least_one, help="runs per task and arm (default: the suite's)")
     bench_run.add_argument("--dry-run", action="store_true", help="list the runs and the spending cap, run nothing")
     bench_run.set_defaults(handler=cmd_bench_run)
     bench_report = bench_sub.add_parser("report", help="compare the arms of saved results (default: the latest run)")
+    bench_report.add_argument(
+        "--suite", type=_suite_name, default=bench.DEFAULT_SUITE, help="suite file bench/NAME.toml (default: bench)"
+    )
     bench_report.add_argument("files", nargs="*", type=Path, help="results/*.jsonl files to combine")
     bench_report.set_defaults(handler=cmd_bench_report)
     return parser
@@ -137,7 +149,7 @@ def cmd_bench_init(args: argparse.Namespace, ctx: Context) -> int:
 
 
 def cmd_bench_run(args: argparse.Namespace, ctx: Context) -> int:
-    suite = bench.load(profile.load(ctx.profile_dir(args.profile)).root)
+    suite = bench.load(profile.load(ctx.profile_dir(args.profile)).root, args.suite)
     runs = bench.plan(suite, set(args.task or []) or None, set(args.arm or []) or None, args.repeats)
     for line in bench.describe(runs, suite):
         ctx.out(line)
@@ -146,7 +158,7 @@ def cmd_bench_run(args: argparse.Namespace, ctx: Context) -> int:
         return 0
     now = datetime.now(UTC)
     results_file = bench.results_path(suite, now)
-    work = ctx.state_dir / "bench" / now.strftime("%Y%m%dT%H%M%SZ")
+    work = bench.work_dir(suite, ctx.state_dir, now)
     results = bench.run(suite, runs, work, results_file, ctx.env, log=ctx.out)
     ctx.out("")
     ctx.out(bench.report(results, [a.name for a in suite.arms]))
@@ -155,10 +167,12 @@ def cmd_bench_run(args: argparse.Namespace, ctx: Context) -> int:
 
 
 def cmd_bench_report(args: argparse.Namespace, ctx: Context) -> int:
-    suite = bench.load(profile.load(ctx.profile_dir(args.profile)).root)
-    files = list(args.files) or sorted((suite.root / "results").glob("*.jsonl"))[-1:]
+    suite = bench.load(profile.load(ctx.profile_dir(args.profile)).root, args.suite)
+    results = bench.results_dir(suite)
+    files = list(args.files) or sorted(results.glob("*.jsonl"))[-1:]
     if not files:
-        raise bench.BenchError(f"no results in {suite.root / 'results'}; run `forge bench run` first")
+        flag = "" if args.suite == bench.DEFAULT_SUITE else f" --suite {args.suite}"
+        raise bench.BenchError(f"no results in {results}; run `forge bench run{flag}` first")
     ctx.out(bench.report(bench.read_results(files), [a.name for a in suite.arms]))
     return 0
 
