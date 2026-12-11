@@ -11,6 +11,8 @@ What forge is and how it is used: [README.md](README.md). This file covers worki
 | `src/agent_forge/sync.py` | Plan then apply, with an ownership manifest: forge only changes or deletes what it wrote; anything else is a conflict. |
 | `src/agent_forge/plugins.py`, `omp_settings.py` | Plugins and omp settings, changed only through the harness's own CLI (`omp plugin`, `claude plugin`, `omp config`). |
 | `src/agent_forge/bench.py`, `bench_template/` | `forge bench`: tasks × arms, costs read from omp transcripts, named quality checks. |
+| `src/agent_forge/outcomes.py` | `forge outcomes`: merged PRs, fix share and reverts per week and repo, and the PR that introduced each fix (git blame, never in a shallow clone). |
+| `src/agent_forge/checklist.py` | `checklist.yml` (review rules as data) and `forge checklist match`: the items whose trigger matches a diff, with no model. |
 | `src/agent_forge/core/` | The layer every profile gets: skills `preflight` and `learn`, omp extensions (repository rules, AI-attribution guard), omp rules. |
 | `src/agent_forge/template/` | What `forge init` writes. |
 | `install.sh` | The one-line installer. |

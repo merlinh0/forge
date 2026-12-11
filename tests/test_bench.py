@@ -77,6 +77,17 @@ def test_runs_every_arm_from_a_fresh_copy_and_records_the_outcome(tmp_path: Path
     assert all("--model" in argv and argv[argv.index("--model") + 1] == suite.model for argv in fake.argvs)
     assert len(results_file.read_text().splitlines()) == 4
     assert bench.read_results([results_file]) == results
+    runs_dirs = sorted((tmp_path / "work").iterdir())
+    assert len(runs_dirs) == 4 and not any((d / "work").exists() for d in runs_dirs)  # copies deleted after the checks
+    assert all((d / "omp.log").is_file() and (d / "check.log").is_file() for d in runs_dirs)
+
+
+def test_keep_work_leaves_each_work_copy(tmp_path: Path) -> None:
+    suite = bench.load(suite_profile(tmp_path))
+    runs = bench.plan(suite, None, None, repeats=1)
+    bench.run(suite, runs, tmp_path / "work", tmp_path / "r.jsonl", {"PATH": "/usr/bin:/bin"}, FakeOmp(),
+              log=lambda _: None, keep_work=True)  # fmt: skip
+    assert all((d / "work").is_dir() for d in (tmp_path / "work").iterdir())
 
 
 def test_report_compares_with_the_first_arm(tmp_path: Path) -> None:

@@ -248,15 +248,21 @@ def run(
     env: Mapping[str, str],
     process: Process = run_process,
     log: Callable[[str], None] = print,
+    keep_work: bool = False,
 ) -> list[Result]:
+    """Runs each task under each arm. A run's work copy (a whole repository for repo tasks) is deleted once its
+    checks are done unless `keep_work`: logs, transcripts and results stay."""
     results: list[Result] = []
     results_file.parent.mkdir(parents=True, exist_ok=True)
     # Found with the caller's PATH, so an arm's env (a wrapper on PATH) cannot hide omp itself.
     omp = shutil.which("omp", path=env.get("PATH")) or "omp"
     for i, (task, arm, repeat) in enumerate(runs, 1):
         log(f"[{i}/{len(runs)}] {task.name} · {arm.name} · #{repeat}")
-        result = _run_one(suite, omp, task, arm, repeat, work_root / f"{i:03d}-{task.name}-{arm.name}-{repeat}", env, process)
+        run_dir = work_root / f"{i:03d}-{task.name}-{arm.name}-{repeat}"
+        result = _run_one(suite, omp, task, arm, repeat, run_dir, env, process)
         results.append(result)
+        if not keep_work:  # 30 runs of a large repository filled a disk with copies nobody reads again
+            shutil.rmtree(run_dir / "work")
         with results_file.open("a", encoding="utf-8") as f:  # one line per run: a crash keeps what finished
             f.write(json.dumps(asdict(result)) + "\n")
         status = "solved" if result.solved else "NOT solved"

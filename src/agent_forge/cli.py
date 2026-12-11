@@ -162,6 +162,7 @@ def _parser() -> argparse.ArgumentParser:
     bench_run.add_argument("--arm", action="append", help="only this arm (repeatable)")
     bench_run.add_argument("--repeats", type=_at_least_one, help="runs per task and arm (default: the suite's)")
     bench_run.add_argument("--dry-run", action="store_true", help="list the runs and the spending cap, run nothing")
+    bench_run.add_argument("--keep-work", action="store_true", help="keep each run's work copy (deleted after its checks)")
     bench_run.set_defaults(handler=cmd_bench_run)
     bench_report = bench_sub.add_parser("report", help="compare the arms of saved results (default: the latest run)")
     bench_report.add_argument(
@@ -236,10 +237,11 @@ def cmd_bench_run(args: argparse.Namespace, ctx: Context) -> int:
     now = datetime.now(UTC)
     results_file = bench.results_path(suite, now)
     work = bench.work_dir(suite, ctx.state_dir, now)
-    results = bench.run(suite, runs, work, results_file, ctx.env, log=ctx.out)
+    results = bench.run(suite, runs, work, results_file, ctx.env, log=ctx.out, keep_work=args.keep_work)
     ctx.out("")
     ctx.out(bench.report(results, [a.name for a in suite.arms]))
-    ctx.out(f"\nSaved {ctx.show(results_file)}. Each run's work copy, transcripts and logs: {ctx.show(work)}.")
+    kept = "work copy, transcripts and logs" if args.keep_work else "transcripts and logs"
+    ctx.out(f"\nSaved {ctx.show(results_file)}. Each run's {kept}: {ctx.show(work)}.")
     return 0
 
 
