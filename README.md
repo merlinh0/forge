@@ -112,6 +112,7 @@ forge only changes what it owns.
 | `forge doctor [--repo PATH]` | Checks the profile (`checklist.yml` included), the harness CLIs and drift, and exits 1 when they are out of sync. `--repo` lists the repository's instruction files and which harness loads each one. |
 | `forge checklist match (--diff FILE \| --base REF) [--repo OWNER/NAME] [--format md\|json]` | Prints the checklist items whose trigger matches a change (below). |
 | `forge bench init \| run \| report` | Measures what a tool changes before you adopt it (below). |
+| `forge scout [--dry-run]` | Weekly: benches the models omp gained since the last run against a role's model, and proposes a role change in the inbox (below). |
 | `forge outcomes [--since DAY] [--until DAY] [--format md\|json]` | Reports how often merged PRs needed a fix, and which PR introduced each fixed bug (below). |
 | `forge learn [--dry-run] [--since DAY] [--limit N]` | Turns each new merged fix into an eval case, and what reviews keep missing into checklist proposals; nightly, through the inbox (below). |
 | `forge schedule install \| remove \| status` | Runs `forge learn` and `forge scout` as launchd jobs at the times of `[schedule]` (below). |
@@ -127,6 +128,7 @@ forge bench run --dry-run         # the runs, and the spending cap they add up t
 forge bench run                   # run them; results go to bench/results/<time>.jsonl
 forge bench report                # compare arms again later, or combine result files
 forge bench run --suite review    # another suite: bench/review.toml, results in bench/results/review/
+forge bench run --model provider/id[:thinking]   # every arm on this model instead of the suite's; the results record it
 ```
 
 `bench/bench.toml` has three parts (a profile can hold more suites, `bench/<name>.toml`, chosen with `--suite <name>` on `run` and `report`; each keeps its own results, so `report` never mixes them):
@@ -144,6 +146,31 @@ Each run starts from a fresh copy of the task: its own git repository, its own s
 - lines changed.
 
 Runs are interleaved across arms, so a slow provider hits every arm alike. Results are appended run by run, so an interrupted bench keeps what finished. Each run's work copy is deleted once its checks are done (its logs and transcripts stay); `--keep-work` keeps it. The report shows medians per arm and deltas against the baseline; a run omp could not start (a bad flag, a missing path) is left out and listed. With a few runs per arm the deltas are noisy: trust a difference only when it holds across repeats and tasks. When a tool earns its place, set its `status` to `adopted` and point `evidence` at the results file.
+
+## Model scout
+
+`forge scout` answers "is the model omp just added better for my role?" with the suites, not with the release notes. It runs weekly (a schedule is yours to set) and never changes omp.
+
+1. **Catalog.** `omp models --json` lists the chat models omp can call (providers without credentials are absent). A model is a *candidate* when it is not in `~/.local/state/forge/scout/seen.json`. The first run only records the catalog there: nothing is new yet. A candidate is marked seen once its runs finished and were judged; one cut off by the budget stays a candidate.
+2. **Runs.** Up to `max_models` candidates, plus the role's current model when its latest results for that suite and arm are incomplete, run `forge bench run --suite <suite> --arm <arm> --model <m>` in this process. A candidate runs at the role's thinking level when omp offers that level for it, else at omp's default. A run starts only while the spend so far plus the suite's per-run cap fits `max_cost` (USD, for the whole run).
+3. **Compare.** `report_command` prints a markdown table with the columns `arm`, `bugs caught`, `clean controls`, `cost`, `$ per caught` (the review suite's `report.py` does); forge appends each model's results file and reads the arm's row. A candidate at least as good on recall and with a strictly lower cost per caught bug, or more clean controls, becomes a `model-role` inbox item with both rows and a caveat that the tune suite is small.
+4. **Approval.** Approve runs `heldout_command` (`{model}` is the candidate) detached, since a held-out suite outlasts the bot's 600 s limit, and posts its output as a `report` with the edit that would adopt it: set `modelRoles.<role>` in `forge.toml`, then `forge sync`. Reject records the decision.
+
+Every run posts one `report` item (also when nothing is new); a run that fails posts an `alert` and exits 2, and a run whose report says a candidate could not be judged exits 1. Nothing is marked seen for a model that has no verdict. `forge scout --dry-run` lists the candidates and what would run, and writes and calls nothing.
+
+```toml
+[scout]
+role = "balanced"                  # modelRoles entry to compare against
+suite = "review-tune"              # the tune suite only; the held-out suite stays for approval
+arm = "bare"
+max_models = 2                     # candidates per run
+max_cost = 30.0                    # USD per run, all models together
+report_command = ["python3", "~/.config/forge/profile/bench/review/report.py", "--suite", "review-tune"]
+heldout_command = ["sh", "-c", "forge bench run --suite review --arm bare --model {model} && python3 ~/.config/forge/profile/bench/review/report.py --suite review"]
+heldout_timeout = 7200             # seconds
+```
+
+Every value is required: forge has no default for what scout may spend or run.
 
 ## Outcomes
 

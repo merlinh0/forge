@@ -16,6 +16,7 @@ text can point at files kept next to it (for example a knowledge/ directory).
 from __future__ import annotations
 
 import json
+import os
 import re
 import tomllib
 from collections.abc import Callable
@@ -108,6 +109,20 @@ class Schedule:
 
 
 @dataclass(frozen=True)
+class Scout:
+    """`[scout]`: what `forge scout` runs, and what it may spend. Every value is the owner's; forge has no defaults."""
+
+    role: str  # the omp model role whose model new models are compared with
+    suite: str  # the tune suite (bench/<suite>.toml)
+    arm: str  # the arm of that suite every model runs
+    max_models: int  # candidates benched per run
+    max_cost: float  # USD, all bench runs of one `forge scout` together
+    report_command: tuple[str, ...]  # prints a markdown table of an arm's metrics; the results files are appended
+    heldout_command: tuple[str, ...]  # run on approval; `{model}` is the candidate; its output becomes the report
+    heldout_timeout: float  # seconds the held-out command may take
+
+
+@dataclass(frozen=True)
 class Profile:
     root: Path
     context: str | None
@@ -122,6 +137,8 @@ class Profile:
     learn: Learn | None = None
     schedule: Schedule | None = None
 
+    scout: Scout | None = None
+
 
 def load(root: Path) -> Profile:
     root = root.expanduser().resolve()
@@ -133,7 +150,7 @@ def load(root: Path) -> Profile:
     except tomllib.TOMLDecodeError as e:
         raise ProfileError(f"{manifest}: {e}") from e
 
-    _only_keys(data, {"version", "plugin", "claude", "omp", "outcomes", "learn", "schedule"}, str(manifest))
+    _only_keys(data, {"version", "plugin", "claude", "omp", "outcomes", "learn", "schedule", "scout"}, str(manifest))
     if data.get("version") != SCHEMA_VERSION:
         raise ProfileError(f"{manifest}: version must be {SCHEMA_VERSION}, got {data.get('version')!r}")
     claude = _table(data.get("claude", {}), f"{manifest} [claude]")
@@ -152,6 +169,8 @@ def load(root: Path) -> Profile:
     schedule = (
         _schedule(_table(data["schedule"], f"{manifest} [schedule]"), f"{manifest} [schedule]") if "schedule" in data else None
     )
+
+    scout = _scout(_table(data["scout"], f"{manifest} [scout]"), f"{manifest} [scout]") if "scout" in data else None
 
     entries = data.get("plugin", [])
     if not isinstance(entries, list):
@@ -176,6 +195,7 @@ def load(root: Path) -> Profile:
         outcomes=outcomes,
         learn=learn,
         schedule=schedule,
+        scout=scout,
     )
 
 
@@ -348,3 +368,36 @@ def _schedule(table: dict[str, object], where: str) -> Schedule:
     if learn is None and scout is None:
         raise ProfileError(f"{where}: set learn, scout or both: the jobs forge schedule installs")
     return Schedule(label=label, timezone=_zone(table.get("timezone"), where), learn=learn, scout=scout)
+
+
+def _scout(table: dict[str, object], where: str) -> Scout:
+    keys = {"role", "suite", "arm", "max_models", "max_cost", "report_command", "heldout_command", "heldout_timeout"}
+    _only_keys(table, keys, where)
+    if missing := sorted(keys - set(table)):
+        raise ProfileError(f"{where}: {', '.join(missing)} required (forge has no default for what scout may spend or run)")
+    names = {k: table[k] for k in ("role", "suite", "arm")}
+    for key, value in names.items():
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+            raise ProfileError(f"{where}: {key} must be a name of letters, digits, '-' and '_', got {value!r}")
+    models, cost, timeout = table["max_models"], table["max_cost"], table["heldout_timeout"]
+    if isinstance(models, bool) or not isinstance(models, int) or models < 1:
+        raise ProfileError(f"{where}: max_models must be a whole number of at least 1, got {models!r}")
+    for key, value in (("max_cost", cost), ("heldout_timeout", timeout)):
+        if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+            raise ProfileError(f"{where}: {key} must be a positive number, got {value!r}")
+    report = tuple(os.path.expanduser(a) for a in _strings(table["report_command"], f"{where}: report_command"))
+    heldout = tuple(os.path.expanduser(a) for a in _strings(table["heldout_command"], f"{where}: heldout_command"))
+    if not report or not heldout:
+        raise ProfileError(f"{where}: report_command and heldout_command need at least the program")
+    if not any("{model}" in a for a in heldout):
+        raise ProfileError(f"{where}: heldout_command must contain {{model}}, which is replaced by the candidate")
+    return Scout(
+        role=cast(str, names["role"]),
+        suite=cast(str, names["suite"]),
+        arm=cast(str, names["arm"]),
+        max_models=models,
+        max_cost=float(cast(float, cost)),
+        report_command=report,
+        heldout_command=heldout,
+        heldout_timeout=float(cast(float, timeout)),
+    )

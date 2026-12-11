@@ -305,3 +305,28 @@ def test_a_work_copy_that_cannot_be_deleted_keeps_the_result(tmp_path: Path) -> 
 
     assert bench.read_results([results_file]) == results and len(results) == len(runs)
     assert sum("could not delete the work copy" in line for line in logged) == len(runs)
+
+
+def test_a_budget_starts_a_run_only_while_the_suite_cap_still_fits(tmp_path: Path) -> None:
+    suite = bench.load(suite_profile(tmp_path))  # at most $1 per run, $0.041 spent per run by FakeOmp
+    runs = bench.plan(suite, None, None, repeats=1)
+    lines: list[str] = []
+
+    results = bench.run(suite, runs, tmp_path / "work", tmp_path / "r.jsonl", {"PATH": "/usr/bin:/bin"}, FakeOmp(),
+                        log=lines.append, budget=1.03)  # fmt: skip
+
+    # The first run fits ($0 + the $1 cap); the second does not ($0.041 + $1 > $1.03).
+    assert len(results) == 1 and results[0].cost == pytest.approx(0.041)
+    assert "stopped" in lines[-1]
+
+
+def test_cli_model_overrides_the_suites_model_and_is_validated(home: Path, ctx: tuple[Context, list[str]]) -> None:
+    context, out = ctx
+    main(["init"], context)
+    main(["bench", "init"], context)
+    out.clear()
+
+    assert main(["bench", "run", "--dry-run", "--repeats", "1", "--model", "anthropic/other:high"], context) == 0
+    assert out[0].startswith("2 run(s) on anthropic/other:high, ")
+    with pytest.raises(SystemExit):
+        main(["bench", "run", "--dry-run", "--model", "bad model"], context)

@@ -11,6 +11,7 @@ What forge is and how it is used: [README.md](README.md). This file covers worki
 | `src/agent_forge/sync.py` | Plan then apply, with an ownership manifest: forge only changes or deletes what it wrote; anything else is a conflict. |
 | `src/agent_forge/plugins.py`, `omp_settings.py` | Plugins and omp settings, changed only through the harness's own CLI (`omp plugin`, `claude plugin`, `omp config`). |
 | `src/agent_forge/bench.py`, `bench_template/` | `forge bench`: tasks × arms, costs read from omp transcripts, named quality checks. |
+| `src/agent_forge/scout.py` | `forge scout`: new omp models since the last run, benched against a role's model, proposed through the inbox; the approval's held-out run. |
 | `src/agent_forge/outcomes.py` | `forge outcomes`: merged PRs, fix share and reverts per week and repo, and the PR that introduced each fix (git blame, never in a shallow clone). |
 | `src/agent_forge/checklist.py` | `checklist.yml` (review rules as data) and `forge checklist match`: the items whose trigger matches a diff, with no model. |
 | `src/agent_forge/learn.py`, `learn_state.py`, `learn_model.py` | `forge learn`: the run (delivery contract in README, `Learn`), what it keeps between runs (ledger, bookmark, run record, lock), and the model, GitHub and bench adapters behind its seams. The inbox handler that applies an answer is in `learn.py`. |

@@ -42,6 +42,7 @@ MAX_COST_EXIT = 3  # omp -p exits 3 when --max-cost stops it
 GRACE_SECONDS = 60  # omp gets --max-time; the bench kills it only after this much longer
 SETUP_SECONDS = 900  # a task's setup command, such as installing dependencies
 CHECK_NAME = re.compile(r"[A-Za-z0-9_-]+")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@:+-]*")  # an omp selector (provider/id, optional :thinking); it ends up in argv
 
 Process = Callable[[Sequence[str], Path, Mapping[str, str], float], tuple[int, str]]  # argv, cwd, env, timeout → code, output
 
@@ -249,14 +250,22 @@ def run(
     process: Process = run_process,
     log: Callable[[str], None] = print,
     keep_work: bool = False,
+    budget: float | None = None,
 ) -> list[Result]:
     """Runs each task under each arm. A run's work copy (a whole repository for repo tasks) is deleted once its
-    checks are done unless `keep_work`: logs, transcripts and results stay."""
+    checks are done unless `keep_work`: logs, transcripts and results stay.
+
+    `budget` (USD, all runs together): a run starts only while what was spent plus the suite's per-run cap fits, so
+    the spend stays under it (omp's own cap lets in-flight requests finish past it). The runs not started are left
+    out of the returned list."""
     results: list[Result] = []
     results_file.parent.mkdir(parents=True, exist_ok=True)
     # Found with the caller's PATH, so an arm's env (a wrapper on PATH) cannot hide omp itself.
     omp = shutil.which("omp", path=env.get("PATH")) or "omp"
     for i, (task, arm, repeat) in enumerate(runs, 1):
+        if budget is not None and sum(r.cost for r in results) + suite.max_cost > budget:
+            log(f"[{i}/{len(runs)}] stopped: ${sum(r.cost for r in results):.2f} spent, another run could reach ${budget:g}")
+            break
         log(f"[{i}/{len(runs)}] {task.name} · {arm.name} · #{repeat}")
         run_dir = work_root / f"{i:03d}-{task.name}-{arm.name}-{repeat}"
         result = _run_one(suite, omp, task, arm, repeat, run_dir, env, process)

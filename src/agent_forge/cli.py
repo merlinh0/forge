@@ -12,7 +12,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -31,6 +31,7 @@ from . import (
     profile,
     repo,
     schedule,
+    scout,
     sync,
 )
 from .harness import Homes
@@ -88,6 +89,7 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
         learn_state.LearnError,
         schedule.ScheduleError,
         outcomes.OutcomesError,
+        scout.ScoutError,
         OSError,
     ) as e:
         print(f"forge: error: {e}", file=sys.stderr)
@@ -106,6 +108,12 @@ def _at_least_one(value: str) -> int:
     if not value.isdigit() or int(value) < 1:
         raise argparse.ArgumentTypeError(f"expected a whole number of at least 1, got {value!r}")
     return int(value)
+
+
+def _model(value: str) -> str:
+    if not bench.MODEL.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"expected a model such as provider/id or provider/id:thinking, got {value!r}")
+    return value
 
 
 def _repo_name(value: str) -> str:
@@ -187,6 +195,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     bench_run.add_argument("--task", action="append", help="only this task (repeatable)")
     bench_run.add_argument("--arm", action="append", help="only this arm (repeatable)")
+    bench_run.add_argument(
+        "--model", type=_model, help="run every arm on this model instead of the suite's (recorded in the results)"
+    )
     bench_run.add_argument("--repeats", type=_at_least_one, help="runs per task and arm (default: the suite's)")
     bench_run.add_argument("--dry-run", action="store_true", help="list the runs and the spending cap, run nothing")
     bench_run.add_argument("--keep-work", action="store_true", help="keep each run's work copy (deleted after its checks)")
@@ -245,6 +256,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     inbox_apply.add_argument("id", type=_item_id, help="the item's id, 16 lowercase hex digits")
     inbox_apply.set_defaults(handler=cmd_inbox_apply)
+
+    scout_cmd = commands.add_parser("scout", help="weekly: bench the models omp gained since the last run against a role's model")
+    scout_cmd.add_argument("--dry-run", action="store_true", help="list the candidates and what would run; run and write nothing")
+    scout_cmd.set_defaults(handler=cmd_scout)
+    scout_sub = scout_cmd.add_subparsers(dest="scout_command")
+    heldout = scout_sub.add_parser("heldout", help=argparse.SUPPRESS)  # started by an approval, see `forge inbox apply`
+    heldout.add_argument("id")
+    heldout.set_defaults(handler=cmd_scout_heldout)
     return parser
 
 
@@ -292,6 +311,8 @@ def cmd_bench_init(args: argparse.Namespace, ctx: Context) -> int:
 
 def cmd_bench_run(args: argparse.Namespace, ctx: Context) -> int:
     suite = bench.load(profile.load(ctx.profile_dir(args.profile)).root, args.suite)
+    if args.model:
+        suite = replace(suite, model=args.model)
     runs = bench.plan(suite, set(args.task or []) or None, set(args.arm or []) or None, args.repeats)
     for line in bench.describe(runs, suite):
         ctx.out(line)
@@ -318,6 +339,26 @@ def cmd_bench_report(args: argparse.Namespace, ctx: Context) -> int:
         raise bench.BenchError(f"no results in {results}; run `forge bench run{flag}` first")
     ctx.out(bench.report(bench.read_results(files), [a.name for a in suite.arms]))
     return 0
+
+
+# --- scout ----------------------------------------------------------------------------------------
+
+
+def _scout_context(prof: profile.Profile, ctx: Context) -> scout.Context:
+    return scout.Context(
+        state_dir=ctx.state_dir, profile_root=prof.root, home=ctx.home, env=ctx.env, run=ctx.run, out=ctx.out,
+        forge_command=ctx.forge_command,
+    )  # fmt: skip
+
+
+def cmd_scout(args: argparse.Namespace, ctx: Context) -> int:
+    loaded = profile.load(ctx.profile_dir(args.profile))
+    return scout.run(_scout_context(loaded, ctx), loaded, args.dry_run)
+
+
+def cmd_scout_heldout(args: argparse.Namespace, ctx: Context) -> int:
+    loaded = profile.load(ctx.profile_dir(args.profile))
+    return scout.run_heldout(_scout_context(loaded, ctx), loaded, args.id)
 
 
 # --- outcomes -------------------------------------------------------------------------------------
@@ -389,7 +430,10 @@ def _inbox_handlers(prof: profile.Profile, ctx: Context) -> dict[str, inbox.Hand
     def clock() -> datetime:
         return datetime.now(UTC)
 
-    return {learn.SOURCE: learn.handler(prof, ctx.state_dir, ctx.spawn, ctx.env, clock)}
+    return {
+        learn.SOURCE: learn.handler(prof, ctx.state_dir, ctx.spawn, ctx.env, clock),
+        scout.SOURCE: scout.make_handler(_scout_context(prof, ctx)),
+    }
 
 
 def cmd_inbox_list(args: argparse.Namespace, ctx: Context) -> int:
