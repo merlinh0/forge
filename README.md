@@ -161,6 +161,8 @@ forge outcomes --since 2026-01-01 --until 2026-12-10 --format json    # every fi
 
 `--since` and `--until` are days in `timezone`, both included. `--until` defaults to today, `--since` to the Monday seven weeks before `--until`'s week.
 
+In JSON each fix's `introduced_by` also carries `merge_commit`: where the introducing PR sits on the base branch, as GitHub names it (`null` when it does not).
+
 A fix is attributed with the method of the review eval: `git blame` at the fix's first parent over the lines the fix changed or deleted (tests, docs, lock and data files left out; a renamed file counts only the lines that changed in it, read under its old name). Each blamed commit is placed in the PR that brought it into the repository: the earliest merged PR of the repository that contains it. forge reads that from the search when the commit is the merge commit of a PR of the window, and otherwise asks GitHub once per commit, whatever the number of fixes that blame it (about 700 calls for a year of three accounts; the REST limit is 5,000 an hour per account). Lines are counted per PR, not per commit, so a PR merged with a merge commit owns its lines as one whatever its number of commits; a commit no PR brought in is a direct push and counts for itself. The PR that owns most of the lines is the introducing PR. Plain blame, not `--first-parent`: that credits the merge that carried a line into the branch, which on a branch fed by release merges and back-merges is the release, not the PR that wrote it. Each fix gets a status:
 
 | Status | Meaning |

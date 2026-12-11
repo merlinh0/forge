@@ -27,7 +27,7 @@ Json = dict[str, object]
 Files = Mapping[str, str | bytes | None]  # a commit's files by path: text, bytes, or None to delete
 
 
-def listed(number: int, title: str, merged_at: str, author: str, base_repo: str) -> Json:
+def listed(number: int, title: str, merged_at: str, author: str, base_repo: str, merge_commit: str | None = None) -> Json:
     """One merged PR as `commits/<sha>/pulls` lists it: `base.repo` is the repository the PR was opened in."""
     return {
         "number": number,
@@ -35,6 +35,7 @@ def listed(number: int, title: str, merged_at: str, author: str, base_repo: str)
         "merged_at": merged_at,
         "user": {"login": author},
         "base": {"repo": {"full_name": base_repo}},
+        **({} if merge_commit is None else {"merge_commit_sha": merge_commit}),
     }
 
 
@@ -1207,3 +1208,54 @@ def test_titles_that_count() -> None:
         False,
     ]
     assert [outcomes.is_revert(t) for t in ('Revert "x"', "revert: PR #1", "feat: revert x")] == [True, True, False]
+
+
+def test_the_introducing_pr_carries_the_commit_that_holds_it_on_the_base_branch(world: World, home: Path) -> None:
+    commits = build_world(world)
+    parser_merge = "9" * 40
+    world.commit_pulls[("acme/app", commits["parser"])] = [
+        listed(2, "feat: parser", "2026-01-05T10:00:00Z", "me", "acme/app", parser_merge)
+    ]
+
+    _, data = report(
+        world, home, "--since", "2026-01-12", "--until", "2026-01-25", clones=local(world)
+    )  # acme/gone: a gap, exit 1
+
+    fixes = {f["number"]: cast(Json, f["introduced_by"]) for f in cast(list[Json], data["fixes"]) if f["repo"] == "acme/app"}
+    assert fixes[5]["merge_commit"] == parser_merge  # a PR before the window: GitHub says where it merged
+    assert fixes[4]["merge_commit"] == commits["lexer"]  # a PR of the window: its own merge commit, no lookup needed
+
+
+@pytest.mark.parametrize("named", [None, "", "not-a-sha", "ABCDEF" * 7])
+def test_a_merge_commit_github_does_not_name_is_none_not_a_guess(world: World, home: Path, named: str | None) -> None:
+    base = fork_history(world)
+    pr = listed(1, "feat: x", "2026-01-10T10:00:00Z", "me", "acme/fork", named)
+    world.commit_pulls[("acme/fork", base)] = [pr]
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 0
+    (fix,) = cast(list[Json], data["fixes"])
+    assert fix["status"] == "ok" and cast(Json, fix["introduced_by"])["merge_commit"] is None
+
+
+def test_a_commit_is_read_as_a_diff_against_its_first_parent_in_the_usual_form(world: World) -> None:
+    repo = world.repo("acme/app")
+    world.commit(repo, "feat: x", {"x.ts": "a\nb\n"})
+    sha = world.commit(repo, "fix: x", {"x.ts": "a\nB\n"})  # the world's git config sets diff.noprefix
+
+    diff = outcomes.commit_diff(world.host(), repo, sha)
+
+    assert (
+        diff.startswith("diff --git a/x.ts b/x.ts\n") and "\x1b[" not in diff
+    )  # prefixes forced, colour off whatever git is set to
+    assert "-b\n+B\n" in diff
+    with pytest.raises(OutcomesError, match="git diff of 000000000000"[:20]):
+        outcomes.commit_diff(world.host(), repo, "0" * 40)
+
+
+def test_the_clone_a_repo_is_blamed_in_is_the_local_one_else_forges_own_bare_clone(tmp_path: Path) -> None:
+    mine = tmp_path / "code/app"
+
+    assert outcomes.clone_path(mine, tmp_path / "state", "acme/app") == mine
+    assert outcomes.clone_path(None, tmp_path / "state", "acme/app") == tmp_path / "state/outcomes/repos/acme__app.git"

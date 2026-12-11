@@ -217,6 +217,7 @@ class Intro:
     title: str
     merged_at: datetime
     author: str
+    merge_commit: str | None = None  # where the PR sits on the base branch, when GitHub names one
 
 
 Origin = Intro | None | str  # where a commit came from: a PR, no PR (a direct push), or why GitHub could not say
@@ -290,6 +291,13 @@ class GitHub:
             raise OutcomesError(f"{where}: {len(nodes)} results returned of {total}")
         return nodes
 
+    def pull_text(self, account: str, repo: str, number: int) -> tuple[str, str]:
+        """(title, description) of a PR; an empty description is an empty string."""
+        what = f"{repo}#{number}"
+        answer = _obj(_json(self.api(account, what, f"repos/{repo}/pulls/{number}"), what), what)
+        title, body = answer.get("title"), answer.get("body")
+        return title if isinstance(title, str) else "", body if isinstance(body, str) else ""
+
     def origin_of(self, account: str, repo: str, commit: str) -> Origin:
         """The PR that brought the commit into `repo`: the earliest merged one that contains it (None: a direct push).
 
@@ -309,8 +317,15 @@ class GitHub:
                 if _get(_obj(_obj(pr.get("base"), what).get("repo"), what), "full_name", str, what).lower() != repo.lower():
                     continue
                 login = _get(_obj(pr.get("user"), what), "login", str, what)
+                merge_commit = pr.get("merge_commit_sha")
                 found.append(
-                    Intro(_get(pr, "number", int, what), _get(pr, "title", str, what), _when(pr["merged_at"], what), login)
+                    Intro(
+                        _get(pr, "number", int, what),
+                        _get(pr, "title", str, what),
+                        _when(pr["merged_at"], what),
+                        login,
+                        merge_commit if isinstance(merge_commit, str) and SHA.fullmatch(merge_commit) else None,
+                    )
                 )
             return min(found, key=lambda intro: intro.merged_at, default=None)
         except OutcomesError as e:
@@ -413,6 +428,11 @@ class Clone:
     missing: Mapping[str, str]  # merge commit -> why the clone lacks its parent, for the fixes it cannot serve
 
 
+def clone_path(local: Path | None, state: Path, repo: str) -> Path:
+    """The clone a repo is blamed in: the local one, else forge's own bare clone under the state directory."""
+    return local or state / "outcomes" / "repos" / f"{repo.replace('/', '__')}.git"
+
+
 def prepare(gh: GitHub, repo: str, fixes: Sequence[Pull], local: Path | None, state: Path) -> Clone:
     """The clone to blame in, and why it cannot serve the fixes whose commit it lacks.
 
@@ -422,7 +442,7 @@ def prepare(gh: GitHub, repo: str, fixes: Sequence[Pull], local: Path | None, st
     """
     host, env = gh.host, gh.env(fixes[0].account)
     auth = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")  # the account's token, not a prompt
-    path = local or state / "outcomes" / "repos" / f"{repo.replace('/', '__')}.git"
+    path = clone_path(local, state, repo)
     cloned = not path.exists()
     if cloned:
         host.log(f"cloning {repo}")
@@ -508,6 +528,15 @@ def diff_stat(host: Host, clone: Path, commit: str) -> tuple[int, int]:
         added += 0 if counts[1] == "-" else int(counts[1])
         deleted += 0 if counts[2] == "-" else int(counts[2])
     return added, deleted
+
+
+def commit_diff(host: Host, clone: Path, commit: str) -> str:
+    """The commit's changes against its first parent, in git's a/ b/ form whatever the user's diff settings say."""
+    flags = ("diff", "--no-color", "--no-ext-diff", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/")
+    done = git(host, clone, *flags, f"{commit}^1", commit)
+    if done.code != 0:
+        raise OutcomesError(f"git diff of {commit[:10]} in {clone} failed: {_reason(done)}")
+    return done.out
 
 
 def partial_read(host: Host, clone: Path, fix: Pull) -> Attribution | None:
@@ -653,7 +682,7 @@ def attribute(
 
     def origin(repo: str, commit: str) -> Origin:
         if known := merged.get((repo, commit)):
-            return Intro(known.number, known.title, known.merged_at, known.account)
+            return Intro(known.number, known.title, known.merged_at, known.account, known.merge_commit)
         return answers[(repo, commit)]
 
     mine = frozenset(account.lower() for account in gh.tokens)
@@ -781,7 +810,13 @@ def _counts(row: Tally) -> dict[str, object]:
 
 
 def _intro(intro: Intro) -> dict[str, object]:
-    return {"number": intro.number, "title": intro.title, "author": intro.author, "merged_at": _stamp(intro.merged_at)}
+    return {
+        "number": intro.number,
+        "title": intro.title,
+        "author": intro.author,
+        "merged_at": _stamp(intro.merged_at),
+        "merge_commit": intro.merge_commit,
+    }
 
 
 def _fix(pull: Pull, a: Attribution, zone: ZoneInfo) -> dict[str, object]:
