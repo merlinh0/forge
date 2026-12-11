@@ -20,7 +20,7 @@ from conftest import FORGE, FakeHarnesses, write_profile
 
 from agent_forge import outcomes
 from agent_forge.cli import Context, main
-from agent_forge.outcomes import Attribution, Done, Intro, OutcomesError, Pull
+from agent_forge.outcomes import Attribution, Done, Intro, Origin, OutcomesError, Pull
 
 ACCOUNTS = ("me", "sasha")  # the profile's accounts; each has a gh login whose token reads `token-<account>`
 Json = dict[str, object]
@@ -125,11 +125,11 @@ class World:
                 path.write_text(content, encoding="utf-8")
         self.git(clone, "add", "--all")
 
-    def commit(self, clone: Path, message: str, files: Files) -> str:
-        """Writes the files (None deletes), commits and pushes to the fake GitHub; the commit's sha."""
+    def commit(self, clone: Path, message: str, files: Files, branch: str = "main") -> str:
+        """Writes the files (None deletes), commits and pushes to `branch` of the fake GitHub; the commit's sha."""
         self.write(clone, files)
         self.git(clone, "commit", "--quiet", "--message", message)
-        self.git(clone, "push", "--quiet", "origin", "HEAD:main")
+        self.git(clone, "push", "--quiet", "origin", f"HEAD:{branch}")
         return self.git(clone, "rev-parse", "HEAD")
 
     def merge(self, clone: Path, message: str, *steps: Files) -> str:
@@ -698,8 +698,8 @@ def test_a_fix_that_only_fills_an_empty_file_has_nothing_to_blame(world: World) 
 
 def test_a_pure_insertion_weighs_half_a_line_on_each_neighbour(world: World) -> None:
     repo = world.repo("acme/weights")
-    world.commit(repo, "feat: a", {"src/a.ts": numbered("a")})
-    world.commit(repo, "feat: b", {"src/b.ts": numbered("b")})
+    first = world.commit(repo, "feat: a", {"src/a.ts": numbered("a")})
+    second = world.commit(repo, "feat: b", {"src/b.ts": numbered("b")})
     fix = world.commit(
         repo,
         "fix: both",
@@ -710,52 +710,160 @@ def test_a_pure_insertion_weighs_half_a_line_on_each_neighbour(world: World) -> 
     result = outcomes.blame_fix(world.host(), repo, pull)
 
     # The insertion gives its two neighbours half a line each, one line in all; the two modified lines of b.ts count two.
-    assert result == outcomes.Blamed(world.git(repo, "rev-parse", "HEAD~1"), 0.67, 2)
+    assert result == outcomes.Blamed({first: 1.0, second: 2.0}, 2)
+
+
+def five(prefix: str, count: int = 5, suffix: str = "") -> str:
+    """Lines `prefix1` to `prefix<count>`, each followed by `suffix`."""
+    return "".join(f"{prefix}{i}{suffix}\n" for i in range(1, count + 1))
 
 
 def merge_history(world: World) -> dict[str, str]:
-    """acme/merged: PR 1 writes src/x.ts lines 1-3 in three commits, PR 2 lines 4-5 in one, PR 3 rewrites all five.
+    """acme/merged: PR 1 writes lines 1-3 of src/x.ts and src/y.ts in three commits, PR 2 lines 4-5 in one commit.
 
-    Every PR is a merge commit. Without `--first-parent` PR 1's lines belong to three commits of one line each and PR 2's to a
-    single commit of two lines, so PR 2 would own more lines than any one commit of PR 1.
+    Every PR is a merge commit. PR 3 then rewrites x.ts and PR 4 y.ts, so that two fixes share their suspects. Plain blame
+    credits PR 1's lines to three commits of one line each and PR 2's to one commit of two: by commit PR 2 owns the most, by PR
+    it is PR 1 (three lines against two).
     """
     repo = world.repo("acme/merged")
     commits = {"base": world.commit(repo, "chore: init", {"README.md": "docs\n"})}
-    commits["one"] = world.merge(
-        repo, "Merge pull request #1 from acme/one", {"src/x.ts": "x1\n"}, {"src/x.ts": "x1\nx2\n"}, {"src/x.ts": "x1\nx2\nx3\n"}
-    )
-    commits["two"] = world.merge(repo, "Merge pull request #2 from acme/two", {"src/x.ts": "x1\nx2\nx3\nx4\nx5\n"})
-    fixed = "".join(f"x{i}-fixed\n" for i in range(1, 6))
-    commits["fix"] = world.merge(repo, "Merge pull request #3 from acme/fix", {"src/x.ts": fixed})
+    steps: list[Files] = [{"src/x.ts": five("x", n), "src/y.ts": five("y", n)} for n in (1, 2, 3)]
+    commits["one"] = world.merge(repo, "Merge pull request #1 from acme/one", *steps)
+    commits["two"] = world.merge(repo, "Merge pull request #2 from acme/two", {"src/x.ts": five("x"), "src/y.ts": five("y")})
+    commits["fix-x"] = world.merge(repo, "Merge pull request #3 from acme/fix-x", {"src/x.ts": five("x", suffix="-fixed")})
+    commits["fix-y"] = world.merge(repo, "Merge pull request #4 from acme/fix-y", {"src/y.ts": five("y", suffix="-fixed")})
     return commits
 
 
-def test_a_merged_pr_owns_its_lines_as_one_not_commit_by_commit(world: World) -> None:
+def pr_commits(world: World, repo: Path, merge: str) -> list[str]:
+    """The commits of a PR merged with a merge commit, oldest first."""
+    return world.git(repo, "rev-list", "--reverse", f"{merge}^1..{merge}^2").split()
+
+
+def test_blame_credits_each_line_to_the_commit_that_wrote_it_not_to_the_merge(world: World) -> None:
     commits = merge_history(world)
     repo = world.root / "dev/acme/merged"
-    pull = bare_pull("acme/merged", 3, "fix: x", datetime(2026, 1, 15, tzinfo=UTC), commits["fix"])
+    pull = bare_pull("acme/merged", 3, "fix: x", datetime(2026, 1, 15, tzinfo=UTC), commits["fix-x"])
 
     result = outcomes.blame_fix(world.host(), repo, pull)
 
-    # PR 1 wrote three of the five lines and PR 2 two: PR 1's merge commit wins with 3/5, whatever the commits inside it.
-    assert result == outcomes.Blamed(commits["one"], 0.6, 1)
+    one, two = pr_commits(world, repo, commits["one"]), pr_commits(world, repo, commits["two"])
+    assert len(one) == 3 and len(two) == 1
+    assert result == outcomes.Blamed({**dict.fromkeys(one, 1.0), two[0]: 2.0}, 1)
 
 
 @pytest.mark.parametrize("github_counts", [None, (99, 98)], ids=["counts agree", "the branch had part of the PR"])
-def test_the_pr_of_a_merge_commit_is_known_from_the_search_without_asking_github(
+def test_a_pr_merged_with_a_merge_commit_owns_its_lines_as_one_whatever_its_commits(
     world: World, home: Path, github_counts: tuple[int, int] | None
 ) -> None:
     commits = merge_history(world)
+    repo = world.root / "dev/acme/merged"
+    one, two = pr_commits(world, repo, commits["one"]), pr_commits(world, repo, commits["two"])
     world.pull("me", "acme/merged", 1, "feat: one", "2026-01-13T09:00:00Z", commits["one"])
     world.pull("me", "acme/merged", 2, "feat: two", "2026-01-14T09:00:00Z", commits["two"])
-    world.pull("me", "acme/merged", 3, "fix: x", "2026-01-15T09:00:00Z", commits["fix"], stat=github_counts)
+    world.pull("me", "acme/merged", 3, "fix: x", "2026-01-15T09:00:00Z", commits["fix-x"], stat=github_counts)
+    world.pull("me", "acme/merged", 4, "fix: y", "2026-01-16T09:00:00Z", commits["fix-y"])
+    for commit in one:
+        world.answer("acme/merged", commit, (1, "feat: one", "2026-01-13T09:00:00Z", "me"))
+    world.answer("acme/merged", two[0], (2, "feat: two", "2026-01-14T09:00:00Z", "me"))
 
     code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
 
-    # A merge commit holds its PR whole: line counts that differ from GitHub's do not make it a partial read.
+    # By commit PR 2's two lines would win; by PR, PR 1 owns three of the five. A merge commit holds its PR whole: line counts
+    # that differ from GitHub's (the branch already had part of the PR) do not make it a partial read.
     assert code == 0
-    assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("ok", 1, 0.6, 1)]
-    assert world.rest_calls == []  # the suspect is the merge commit of PR 1: a PR of the window, so nothing to look up
+    assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("ok", 1, 0.6, 1), ("ok", 1, 0.6, 1)]
+    # One lookup per commit, however many fixes blame it: PR 1's three and PR 2's one, not eight.
+    assert sorted(world.rest_calls) == sorted(("acme/merged", c) for c in [*one, *two])
+
+
+def test_a_release_merge_is_not_the_suspect_the_pr_that_wrote_the_line_is(world: World, home: Path) -> None:
+    repo = world.repo("acme/flow")
+    world.commit(repo, "chore: init", {"README.md": "docs\n"})  # main plays the release branch
+    world.git(repo, "checkout", "--quiet", "-b", "dev")
+    one = world.commit(repo, "feat: one (#1)", {"src/a.ts": numbered("a")}, branch="dev")  # mine, squashed into dev
+    two = world.commit(repo, "feat: two (#7)", {"src/b.ts": numbered("b")}, branch="dev")  # someone else's
+    world.git(repo, "checkout", "--quiet", "main")
+    world.git(repo, "merge", "--quiet", "--no-ff", "--message", "chore: merge release flow 1.0.0 into master", "dev")
+    world.git(repo, "push", "--quiet", "origin", "HEAD:main")
+    release = world.git(repo, "rev-parse", "HEAD")
+    fix_a = world.commit(repo, "fix: a (#2)", {"src/a.ts": numbered("a", {2: "a2-fixed"})})  # fixes on the release branch
+    fix_b = world.commit(repo, "fix: b (#3)", {"src/b.ts": numbered("b", {3: "b3-fixed"})})
+    world.pull("me", "acme/flow", 1, "feat: one", "2026-01-13T09:00:00Z", one)
+    world.pull("me", "acme/flow", 2, "fix: a", "2026-01-15T09:00:00Z", fix_a)
+    world.pull("me", "acme/flow", 3, "fix: b", "2026-01-16T09:00:00Z", fix_b)
+    world.answer("acme/flow", two, (7, "feat: two", "2026-01-13T10:00:00Z", "alice"))
+    # What `--first-parent` would have named: the merge that brought both lines into the release branch.
+    world.answer("acme/flow", release, (9, "chore: merge release 1.0.0", "2026-01-14T09:00:00Z", "release-bot"))
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 0
+    assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("ok", 1, 1.0, 1), ("intro-other-author", 7, 1.0, 1)]
+    # PR 1's commit is the merge commit of a PR of the window; the other is looked up once; the release merge never is.
+    assert world.rest_calls == [("acme/flow", two)]
+
+
+def test_a_commit_belongs_to_the_pr_that_merged_it_first_not_to_a_later_one_of_the_accounts(world: World, home: Path) -> None:
+    repo = world.repo("acme/stack")
+    base = world.commit(repo, "feat: x", {"src/x.ts": numbered("x")})
+    fix = world.commit(repo, "fix: x", {"src/x.ts": numbered("x", {2: "x2-fixed"})})
+    world.pull("me", "acme/stack", 3, "fix: x", "2026-01-15T09:00:00Z", fix)
+    # Both PRs list the commit: alice's feature merged first, a release of mine merged later.
+    world.commit_pulls[("acme/stack", base)] = [
+        listed(9, "chore: release", "2026-01-10T10:00:00Z", "me", "acme/stack"),
+        listed(7, "feat: x", "2026-01-05T10:00:00Z", "alice", "acme/stack"),
+    ]
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 0
+    assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("intro-other-author", 7, 1.0, 1)]
+
+
+def pr(number: int, days_before: int, author: str = "me") -> Intro:
+    """A PR merged `days_before` days before 2026-01-15."""
+    return Intro(number, f"feat: {number}", datetime(2026, 1, 15, tzinfo=UTC) - timedelta(days=days_before), author)
+
+
+def test_settle_sums_the_lines_of_each_pr_not_of_each_commit() -> None:
+    fix = bare_pull("acme/app", 9, "fix: x", datetime(2026, 1, 15, tzinfo=UTC), "f" * 40)
+    one, two = pr(1, 5), pr(2, 4, "alice")
+    a1, a2, a3, b = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    blamed = outcomes.Blamed({a1: 1.0, a2: 1.0, a3: 1.0, b: 2.0}, 2)
+    origins: dict[str, Origin] = {a1: one, a2: one, a3: one, b: two}
+
+    result = outcomes.settle(fix, blamed, origins, frozenset({"me"}))
+
+    # By commit PR 2's two lines would win; by PR, PR 1 owns three of five, and its heaviest commit is the first of its three.
+    assert result == Attribution("ok", commit=a1, share=0.6, ranges=2, intro=one)
+
+
+def test_settle_gives_a_tie_to_the_pr_merged_first_and_counts_a_direct_push_for_itself() -> None:
+    fix = bare_pull("acme/app", 9, "fix: x", datetime(2026, 1, 15, tzinfo=UTC), "f" * 40)
+    early, late = pr(1, 9), pr(2, 1)
+    c1, c2, c3 = "1" * 40, "2" * 40, "3" * 40
+    mine = frozenset({"me"})
+
+    tie = outcomes.settle(fix, outcomes.Blamed({c1: 1.0, c2: 1.0}, 1), {c1: late, c2: early}, mine)
+    direct = outcomes.settle(fix, outcomes.Blamed({c1: 3.0, c2: 2.0}, 1), {c1: None, c2: early}, mine)
+    # Two direct pushes are two suspects, not one pool of four lines: the PR with three beats each of them.
+    pushes = outcomes.settle(fix, outcomes.Blamed({c1: 2.0, c2: 2.0, c3: 3.0}, 1), {c1: None, c2: None, c3: early}, mine)
+
+    assert tie.intro == early  # c1 sorts first, but its PR merged later
+    assert (direct.status, direct.intro, direct.commit, direct.share) == ("intro-direct-push", None, c1, 0.6)
+    assert (pushes.status, pushes.intro, pushes.commit) == ("ok", early, c3)
+
+
+def test_settle_gives_up_on_a_fix_when_one_of_its_commits_cannot_be_placed() -> None:
+    fix = bare_pull("acme/app", 9, "fix: x", datetime(2026, 1, 15, tzinfo=UTC), "f" * 40)
+    c1, c2 = "1" * 40, "2" * 40
+    origins: dict[str, Origin] = {c1: pr(1, 5), c2: "PRs of acme/app@2222222222: HTTP 502"}
+
+    result = outcomes.settle(fix, outcomes.Blamed({c1: 3.0, c2: 1.0}, 2), origins, frozenset({"me"}))
+
+    # Even the lighter commit: it could belong to a PR that outweighs the others.
+    assert (result.status, result.commit, result.detail, result.intro) == ("lookup-failed", c2, origins[c2], None)
 
 
 def rebase_history(world: World, last: Files) -> dict[str, str]:
@@ -816,18 +924,13 @@ def test_a_rebase_merged_fix_is_not_attributed_from_its_last_commit(
 def test_a_pr_never_introduces_the_bug_it_fixes() -> None:
     merged = datetime(2026, 1, 15, tzinfo=UTC)
     fix = bare_pull("acme/app", 7, "fix: x", merged, "f" * 40)
-    blamed = outcomes.Blamed("a" * 40, 0.8, 3)
-    mine = frozenset({"me", "sasha"})
-    own, earlier = Intro(7, "fix: x", merged, "me"), Intro(3, "feat: y", merged - timedelta(days=2), "sasha")
+    a, b = "a" * 40, "b" * 40
+    origins: dict[str, Origin] = {a: Intro(7, "fix: x", merged, "me"), b: pr(3, 2)}
 
-    result = outcomes.settle(fix, blamed, (own,), mine)
+    result = outcomes.settle(fix, outcomes.Blamed({a: 4.0, b: 1.0}, 3), origins, frozenset({"me", "sasha"}))
 
-    assert (result.status, result.intro, result.commit, result.share, result.ranges) == ("diff-mismatch", None, "a" * 40, 0.8, 3)
+    assert (result.status, result.intro, result.commit, result.share, result.ranges) == ("diff-mismatch", None, a, 0.8, 3)
     assert "written by its own PR (#7)" in str(result.detail)
-    # Stacked PRs share a commit: the earlier one introduced it, the fix is not its own suspect.
-    assert outcomes.settle(fix, blamed, (own, earlier), mine) == Attribution(
-        "ok", commit="a" * 40, share=0.8, ranges=3, intro=earlier
-    )
 
 
 def test_diff_stat_follows_renames_and_counts_no_line_of_a_binary_file(world: World) -> None:
@@ -871,7 +974,7 @@ def test_a_renamed_file_is_blamed_for_the_lines_that_changed_not_for_all_of_them
     # The old name, where the first parent has the file, and nothing at all for the pure rename.
     assert outcomes.old_ranges(world.host(), repo, fix) == [("src/old.ts", 9, 1)]
     # Line 9 belongs to the second commit. Counting the whole moved files, the first commit's lines would outweigh it.
-    assert outcomes.blame_fix(world.host(), repo, pull) == outcomes.Blamed(second, 1.0, 1)
+    assert outcomes.blame_fix(world.host(), repo, pull) == outcomes.Blamed({second: 1.0}, 1)
 
 
 def test_old_ranges_survive_awkward_files(world: World) -> None:

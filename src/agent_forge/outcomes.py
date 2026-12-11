@@ -4,9 +4,9 @@ Ported from the review-eval build (bench/review/build.md in the profile):
 1. GitHub search lists the PRs the profile's accounts merged in the window, one GraphQL query per half-month so that none
    reaches the search API's 1000-result cap.
 2. Per ISO week and per repo: merged PRs, `fix` PRs (title starts with `fix`) and reverts.
-3. For each fix, `git blame --first-parent` at the fix's first parent over the lines the fix changed or deleted (tests, docs,
-   lock and data files left out). The commit that owns most of them is the suspect, and the PR that merged it is the
-   introducing PR.
+3. For each fix, `git blame` at the fix's first parent over the lines the fix changed or deleted (tests, docs, lock and data
+   files left out). Each blamed commit is placed in the PR that brought it into the repository, the earliest merged one that
+   contains it, and the PR that owns most of those lines is the introducing PR.
 
 A repo that cannot be cloned or queried leaves its fixes unattributed, with the reason. Nothing is counted as zero.
 """
@@ -77,7 +77,7 @@ Status = Literal[
     "no-clone",  # no clone of the repo could be had
     "commit-missing",  # the clone lacks the fix's commit, and a fetch did not bring it, or could not run
     "blame-empty",  # git could not blame any line the fix changed
-    "lookup-failed",  # GitHub could not say which PR merged the suspect commit
+    "lookup-failed",  # GitHub could not say which PR brought in one of the commits the fix changed
     "diff-mismatch",  # the commit read is not the whole PR: a rebase merge names only the last of the PR's commits
 ]
 STATUSES: tuple[Status, ...] = get_args(Status)
@@ -211,12 +211,15 @@ class Pull:
 
 @dataclass(frozen=True)
 class Intro:
-    """The PR a suspect commit came from."""
+    """A PR a commit came in with."""
 
     number: int
     title: str
     merged_at: datetime
     author: str
+
+
+Origin = Intro | None | str  # where a commit came from: a PR, no PR (a direct push), or why GitHub could not say
 
 
 def _pull(node: object, account: str) -> Pull:
@@ -287,11 +290,13 @@ class GitHub:
             raise OutcomesError(f"{where}: {len(nodes)} results returned of {total}")
         return nodes
 
-    def pulls_of(self, account: str, repo: str, commit: str) -> tuple[Intro, ...] | str:
-        """The merged PRs of `repo` that contain the commit (none: a direct push), or why GitHub could not say.
+    def origin_of(self, account: str, repo: str, commit: str) -> Origin:
+        """The PR that brought the commit into `repo`: the earliest merged one that contains it (None: a direct push).
 
-        The endpoint answers for the whole fork network: asked about a fork, it also lists the PRs of the repository it was
-        forked from, numbered in that repository. Those are not PRs of `repo`, and a number alone would identify the wrong one.
+        Or why GitHub could not say. A commit can be in several merged PRs, a release PR carrying the commits of the feature
+        PRs it merges, stacked PRs sharing theirs: the first to merge brought it in. The endpoint answers for the whole fork
+        network too: asked about a fork, it also lists the PRs of the repository it was forked from, numbered in that
+        repository. Those are not PRs of `repo`, and a number alone would identify the wrong one.
         """
         what = f"PRs of {repo}@{commit[:10]}"
         try:
@@ -307,7 +312,7 @@ class GitHub:
                 found.append(
                     Intro(_get(pr, "number", int, what), _get(pr, "title", str, what), _when(pr["merged_at"], what), login)
                 )
-            return tuple(found)
+            return min(found, key=lambda intro: intro.merged_at, default=None)
         except OutcomesError as e:
             return str(e)
 
@@ -472,8 +477,7 @@ def old_ranges(host: Host, clone: Path, commit: str) -> list[tuple[str, int, int
 
 @dataclass(frozen=True)
 class Blamed:
-    commit: str  # the commit that owns most of the lines the fix changed
-    share: float  # of those lines
+    weights: dict[str, float]  # commit -> lines of the fix it last wrote (an insertion weighs half a line on each neighbour)
     ranges: int  # hunks blamed
 
 
@@ -481,7 +485,7 @@ class Blamed:
 class Attribution:
     status: Status
     detail: str | None = None  # why, for a status in FAILED
-    commit: str | None = None
+    commit: str | None = None  # the commit that wrote most of the lines of the PR that owns most of them
     share: float | None = None
     ranges: int | None = None
     intro: Intro | None = None
@@ -533,11 +537,11 @@ def partial_read(host: Host, clone: Path, fix: Pull) -> Attribution | None:
 
 
 def blame_fix(host: Host, clone: Path, fix: Pull) -> Attribution | Blamed:
-    """The commit that owns most of the lines the fix changed or deleted, or why there is none.
+    """The commits that last wrote the lines the fix changed or deleted, with their line counts, or why there are none.
 
-    `--first-parent` makes a line belong to the commit that brought it into the branch: the merge commit of its PR in a repo
-    that merges with merge commits (the one `mergeCommit` names), the squash commit in one that squashes. Without it a PR
-    spread over three commits would lose each of its lines to its own commit, and a one-commit PR would outweigh it.
+    Plain blame: a line belongs to the commit that wrote it, whatever merge brought it in. `--first-parent` would credit the
+    merge commit that brought it into the branch, which on a branch fed by release merges and back-merges is the release,
+    not the PR whose commit it carries. `settle` puts the commits in their PRs.
     """
     ranges = old_ranges(host, clone, fix.merge_commit)
     if not ranges:
@@ -547,8 +551,7 @@ def blame_fix(host: Host, clone: Path, fix: Pull) -> Attribution | Blamed:
     for file, first, count in ranges:
         insertion = count == 0  # its neighbours each carry half a line
         low, high = (max(1, first), first + 1) if insertion else (first, first + count - 1)
-        args = ("blame", "-w", "--first-parent", "--porcelain", "-L", f"{low},{high}", f"{fix.merge_commit}^1", "--", file)
-        done = git(host, clone, *args)
+        done = git(host, clone, "blame", "-w", "--porcelain", "-L", f"{low},{high}", f"{fix.merge_commit}^1", "--", file)
         if done.code != 0:  # an empty file, a submodule: nothing to blame there
             error = error or _reason(done)
             continue
@@ -557,23 +560,43 @@ def blame_fix(host: Host, clone: Path, fix: Pull) -> Attribution | Blamed:
                 weights[line[:40]] += 0.5 if insertion else 1.0
     if not weights:
         return Attribution("blame-empty", detail=error or "git blame returned no line")
-    commit, top = max(weights.items(), key=lambda item: item[1])
-    return Blamed(commit, round(top / sum(weights.values()), 2), len(ranges))
+    return Blamed(dict(weights), len(ranges))
 
 
-def settle(fix: Pull, blamed: Blamed, intros: tuple[Intro, ...] | str, mine: frozenset[str]) -> Attribution:
-    if isinstance(intros, str):
-        return Attribution("lookup-failed", detail=intros, commit=blamed.commit, share=blamed.share, ranges=blamed.ranges)
-    ours = [i for i in intros if i.author.lower() in mine]
-    status: Status = "ok" if ours else "intro-other-author" if intros else "intro-direct-push"
-    intro = min(ours or intros, key=lambda i: i.merged_at, default=None)
-    if intro is not None and intro.number == fix.number:
+@dataclass
+class _Tally:
+    pr: Intro | None  # None: a commit no PR brought in, which stands for itself
+    commit: str  # its heaviest commit
+    lines: float = 0.0
+
+
+def settle(fix: Pull, blamed: Blamed, origins: Mapping[str, Origin], mine: frozenset[str]) -> Attribution:
+    """The PR that owns most of the lines the fix changed: line counts summed per PR, not per commit.
+
+    A PR merged with a merge commit is several commits, and each line belongs to the one that wrote it: a PR spread over three
+    commits of one line each would lose to a one-commit PR that wrote two. A commit no PR brought in (a direct push) stands
+    for itself. A tie goes to the PR merged first.
+    """
+    tallies: dict[str, _Tally] = {}
+    for commit, lines in sorted(blamed.weights.items(), key=lambda item: (-item[1], item[0])):  # heaviest first
+        origin = origins[commit]
+        if isinstance(origin, str):
+            return Attribution("lookup-failed", detail=origin, commit=commit, ranges=blamed.ranges)
+        tally = tallies.setdefault(commit if origin is None else f"#{origin.number}", _Tally(origin, commit))
+        tally.lines += lines
+    never = datetime.max.replace(tzinfo=UTC)
+    top = min(tallies.values(), key=lambda t: (-t.lines, t.pr.merged_at if t.pr else never, t.commit))
+    share = round(top.lines / sum(blamed.weights.values()), 2)
+    if top.pr is None:
+        return Attribution("intro-direct-push", commit=top.commit, share=share, ranges=blamed.ranges)
+    if top.pr.number == fix.number:
         # A PR cannot introduce the bug it fixes: the commit read is not the whole PR, and its other commits were blamed.
         detail = (
             f"the lines the fix changed were last written by its own PR (#{fix.number}), so the commit read is only part of it"
         )
-        return Attribution("diff-mismatch", detail=detail, commit=blamed.commit, share=blamed.share, ranges=blamed.ranges)
-    return Attribution(status, commit=blamed.commit, share=blamed.share, ranges=blamed.ranges, intro=intro)
+        return Attribution("diff-mismatch", detail=detail, commit=top.commit, share=share, ranges=blamed.ranges)
+    status: Status = "ok" if top.pr.author.lower() in mine else "intro-other-author"
+    return Attribution(status, commit=top.commit, share=share, ranges=blamed.ranges, intro=top.pr)
 
 
 def attribute(
@@ -613,28 +636,32 @@ def attribute(
 
     with ThreadPoolExecutor(WORKERS) as pool:
         blamed = list(pool.map(blame, work))
-    merged = {(p.repo, p.merge_commit): p for p in pulls}  # a suspect that is one of these PRs' merge commits needs no lookup
-    asks: dict[tuple[str, str], str] = {}  # (repo, suspect commit) -> the account to ask as
+    merged = {(p.repo, p.merge_commit): p for p in pulls}  # a commit that is one of these PRs' merge commits needs no lookup
+    asks: dict[tuple[str, str], str] = {}  # (repo, commit) -> the account to ask as: one lookup per commit, whatever the fixes
     for (fix, _), outcome in zip(work, blamed, strict=True):
-        if isinstance(outcome, Blamed) and (fix.repo, outcome.commit) not in merged:
-            asks[(fix.repo, outcome.commit)] = fix.account
-    host.log(f"asking GitHub which PR merged {len(asks)} suspect commits")
+        if isinstance(outcome, Blamed):
+            for commit in outcome.weights:
+                if (fix.repo, commit) not in merged:
+                    asks.setdefault((fix.repo, commit), fix.account)
+    host.log(f"asking GitHub which PR brought in {len(asks)} commits")
 
-    def lookup(key: tuple[str, str]) -> tuple[Intro, ...] | str:
-        return gh.pulls_of(asks[key], *key)
+    def lookup(key: tuple[str, str]) -> Origin:
+        return gh.origin_of(asks[key], *key)
 
     with ThreadPoolExecutor(LOOKUP_WORKERS) as pool:
         answers = dict(zip(asks, pool.map(lookup, asks), strict=True))
+
+    def origin(repo: str, commit: str) -> Origin:
+        if known := merged.get((repo, commit)):
+            return Intro(known.number, known.title, known.merged_at, known.account)
+        return answers[(repo, commit)]
+
     mine = frozenset(account.lower() for account in gh.tokens)
     for (fix, _), outcome in zip(work, blamed, strict=True):
         if isinstance(outcome, Attribution):
             result[fix.id] = outcome
-            continue
-        known = merged.get((fix.repo, outcome.commit))
-        intros = (
-            (Intro(known.number, known.title, known.merged_at, known.account),) if known else answers[(fix.repo, outcome.commit)]
-        )
-        result[fix.id] = settle(fix, outcome, intros, mine)
+        else:
+            result[fix.id] = settle(fix, outcome, {c: origin(fix.repo, c) for c in outcome.weights}, mine)
     return result, notes
 
 
