@@ -350,28 +350,39 @@ def origin_repo(url: str) -> str | None:
     return match[1] if match else None
 
 
-def local_clones(host: Host, home: Path, patterns: Sequence[str]) -> dict[str, Path]:
-    """The local clones the profile lists, by the lower-cased owner/name of their `origin`. The first usable one wins.
+def shallow_reason(host: Host, clone: Path) -> str | None:
+    """Why blame in this clone cannot be trusted, or None when it holds the whole history.
 
-    A shallow clone is never used: git blames every line older than its boundary on the boundary commit, a plausible and
-    wrong suspect. forge skips it, says so, and keeps its own full clone of that repo instead.
+    A shallow clone ends its history at boundary commits and git blames every older line on them: a plausible, wrong suspect.
+    """
+    done = git(host, clone, "rev-parse", "--is-shallow-repository")
+    answer = done.out.strip()
+    if answer == "false":
+        return None
+    return "a shallow clone" if answer == "true" else f"a clone that git cannot tell is shallow ({_reason(done)})"
+
+
+def local_clones(host: Host, home: Path, patterns: Sequence[str]) -> tuple[dict[str, Path], dict[str, list[str]]]:
+    """The local clones the profile lists, by the lower-cased owner/name of their `origin`, and the ones passed over.
+
+    The first usable clone of a repo wins. A shallow clone is never usable: forge takes the next clone listed or keeps its own
+    full clone. The second dict says, per repo, which clones were passed over and why, for the report's notes.
     """
     found: dict[str, Path] = {}
+    skipped: dict[str, list[str]] = {}
     for pattern in patterns:
         for candidate in sorted(glob.glob(str(home / pattern[2:]) if pattern.startswith("~/") else pattern)):
             path = Path(candidate)
             if not ((path / ".git").exists() or ((path / "HEAD").is_file() and (path / "objects").is_dir())):
                 continue
             done = git(host, path, "config", "--get", "remote.origin.url")
-            if done.code != 0 or not (repo := origin_repo(done.out)):
+            if done.code != 0 or not (repo := origin_repo(done.out)) or repo.lower() in found:
                 continue
-            shallow = git(host, path, "rev-parse", "--is-shallow-repository")
-            if shallow.out.strip() != "false":
-                why = "a shallow clone" if shallow.out.strip() == "true" else f"unverifiable ({_reason(shallow)})"
-                host.log(f"not using {path}: {why}, and blame would stop at its boundary")
-                continue
-            found.setdefault(repo.lower(), path)
-    return found
+            if why := shallow_reason(host, path):
+                skipped.setdefault(repo.lower(), []).append(f"{path}, {why}")
+            else:
+                found[repo.lower()] = path
+    return found, skipped
 
 
 def has_parent(host: Host, clone: Path, commit: str) -> bool:
@@ -399,6 +410,8 @@ def prepare(gh: GitHub, repo: str, fixes: Sequence[Pull], local: Path | None, st
         if done.code != 0:
             raise OutcomesError(f"git clone of {repo} failed: {gh.reason(done)}")
         os.replace(partial, path)
+    elif local is None and (why := shallow_reason(host, path)):  # a clone of forge's own, found shallow
+        raise OutcomesError(f"{path} is {why}: remove it, and forge clones {repo} in full")
     missing = [f for f in fixes if not has_parent(host, path, f.merge_commit)]
     if missing and not cloned:
         host.log(f"fetching {repo} into {path}")
@@ -486,15 +499,16 @@ def settle(fix: Pull, blamed: Blamed, intros: tuple[Intro, ...] | str, mine: fro
 
 def attribute(
     gh: GitHub, patterns: Sequence[str], home: Path, state: Path, pulls: Sequence[Pull]
-) -> dict[tuple[str, int], Attribution]:
-    """An Attribution for every fix among the pulls."""
+) -> tuple[dict[tuple[str, int], Attribution], list[str]]:
+    """An Attribution for every fix among the pulls, and notes on how the clones were chosen."""
     host = gh.host
     by_repo: dict[str, list[Pull]] = {}
     for pull in pulls:
         if is_fix(pull.title):
             by_repo.setdefault(pull.repo, []).append(pull)
-    local = local_clones(host, home, patterns)
+    local, skipped = local_clones(host, home, patterns)
     result: dict[tuple[str, int], Attribution] = {}
+    notes: list[str] = []
     work: list[tuple[Pull, Path]] = []
     for repo, fixes in sorted(by_repo.items()):
         try:
@@ -502,6 +516,10 @@ def attribute(
         except OutcomesError as e:
             result.update({f.id: Attribution("no-clone", detail=str(e)) for f in fixes})
             continue
+        notes += [
+            f"{repo}: not blamed in {why} (blame would stop at its boundary); blamed in {clone} instead"
+            for why in skipped.get(repo.lower(), ())
+        ]
         for fix in fixes:
             if fix.merge_commit in missing:
                 result[fix.id] = Attribution(
@@ -538,7 +556,7 @@ def attribute(
             (Intro(known.number, known.title, known.merged_at, known.account),) if known else answers[(fix.repo, outcome.commit)]
         )
         result[fix.id] = settle(fix, outcome, intros, mine)
-    return result
+    return result, notes
 
 
 # --- the report -------------------------------------------------------------------------------------
@@ -552,6 +570,7 @@ class Report:
     accounts: tuple[str, ...]
     pulls: tuple[Pull, ...]  # every PR merged in the window, oldest first
     attributions: Mapping[tuple[str, int], Attribution]  # one per fix
+    notes: tuple[str, ...] = ()  # how the numbers were made, where the reader should know: clones passed over
 
     @property
     def failed(self) -> bool:
@@ -571,7 +590,8 @@ def collect(host: Host, config: Outcomes, home: Path, state: Path, since: date, 
     gh = GitHub(host, config.accounts)
     pulls = fetch_pulls(gh, config.accounts, since, until, config.timezone)
     host.log(f"{len(pulls)} merged PRs, {sum(is_fix(p.title) for p in pulls)} of them fixes")
-    return Report(since, until, config.timezone, config.accounts, tuple(pulls), attribute(gh, config.clones, home, state, pulls))
+    attributions, notes = attribute(gh, config.clones, home, state, pulls)
+    return Report(since, until, config.timezone, config.accounts, tuple(pulls), attributions, tuple(notes))
 
 
 @dataclass
@@ -685,6 +705,7 @@ def as_json(report: Report) -> dict[str, object]:
         "repos": [{"repo": r, **_counts(t)} for r, t in _repos(report)],
         "fixes": [_fix(p, report.attributions[p.id], report.zone) for p in report.pulls if p.id in report.attributions],
         "unavailable": _unavailable(report),
+        "notes": list(report.notes),
     }
 
 
@@ -725,4 +746,8 @@ def as_markdown(report: Report) -> list[str]:
     if unavailable := _unavailable(report):
         lines += ["## Not attributed: a gap, not a zero", ""]
         lines += [f"- {u['repo']}: {u['fixes']} fix(es). {u['reason']}" for u in unavailable]
+        lines.append("")
+    if report.notes:
+        lines += ["## Notes", ""]
+        lines += [f"- {note}" for note in report.notes]
     return lines

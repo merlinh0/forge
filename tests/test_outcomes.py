@@ -286,6 +286,7 @@ def test_weeks_repos_and_every_attribution_status(world: World, home: Path) -> N
     code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-25", clones=local(world))
 
     assert code == 1  # acme/gone could not be attributed: the report says so and the exit code too
+    assert data["notes"] == []
     assert data["window"] == {"since": "2026-01-12", "until": "2026-01-25", "timezone": "Europe/Paris"}
     assert data["accounts"] == list(ACCOUNTS)
     totals = cast(Json, data["totals"])
@@ -388,10 +389,10 @@ def test_a_stale_local_clone_is_fetched_once_and_a_complete_one_never(world: Wor
     assert not (home / ".local/state/forge/outcomes").exists()  # a local clone was used: nothing cloned
 
 
-def shallow_history(world: World) -> list[str]:
-    """acme/app: PR 1 writes a.ts, PR 2 adds b.ts, PR 3 fixes a line of a.ts that PR 1 wrote. Returns a depth-2 clone's glob.
+def shallow_history(world: World, depth: int) -> Path:
+    """acme/app: PR 1 writes a.ts, PR 2 adds b.ts, PR 3 fixes a line of a.ts that PR 1 wrote. Returns a shallow clone of it.
 
-    A clone of depth 2 ends at PR 2: git blames the line on PR 2's commit, the boundary, not on PR 1.
+    Depth 2 ends the history at PR 2's commit: git blames the line on that boundary, not on PR 1. Depth 1 lacks the fix's parent.
     """
     app = world.repo("acme/app")
     base = world.commit(app, "feat: base", {"src/a.ts": numbered("a")})
@@ -401,32 +402,66 @@ def shallow_history(world: World) -> list[str]:
     world.pull("me", "acme/app", 2, "feat: other", "2026-01-14T09:00:00Z", other)
     world.pull("me", "acme/app", 3, "fix: a", "2026-01-15T09:00:00Z", fix)
     shallow = world.root / "shallow/acme/app"
-    world.git(world.root, "clone", "--quiet", "--depth", "2", f"file://{world.hub}/acme/app.git", str(shallow))
+    world.git(world.root, "clone", "--quiet", "--depth", str(depth), f"file://{world.hub}/acme/app.git", str(shallow))
     world.git(shallow, "remote", "set-url", "origin", "https://github.com/acme/app.git")
     assert world.git(shallow, "rev-parse", "--is-shallow-repository") == "true"
-    return [str(world.root / "shallow/*/*")]
+    return shallow
 
 
-def test_a_shallow_clone_is_not_used_so_forge_keeps_its_own(world: World, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    shallow = shallow_history(world)
+def shallow_note(shallow: Path, used: Path) -> str:
+    return f"acme/app: not blamed in {shallow}, a shallow clone (blame would stop at its boundary); blamed in {used} instead"
 
-    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=shallow)
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_a_shallow_clone_is_not_blamed_in_forge_keeps_its_own_and_says_so(world: World, home: Path, depth: int) -> None:
+    shallow = shallow_history(world, depth)
+    own = home / ".local/state/forge/outcomes/repos/acme__app.git"
+    args = ("--since", "2026-01-12", "--until", "2026-01-18")
+    listed = [str(world.root / "shallow/*/*")]
+
+    code, data = report(world, home, *args, clones=listed)
 
     assert code == 0
-    (fix,) = (f for f in cast(list[Json], data["fixes"]))
-    assert outline(fix) == ("ok", 1, 1.0, 1)  # PR 1 wrote the line; the shallow clone would have named PR 2
-    assert (home / ".local/state/forge/outcomes/repos/acme__app.git/HEAD").is_file()
-    assert "a shallow clone, and blame would stop at its boundary" in capsys.readouterr().err
+    assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("ok", 1, 1.0, 1)]  # a depth-2 clone would name PR 2
+    assert (own / "HEAD").is_file()
+    assert data["notes"] == [shallow_note(shallow, own)]
+    assert f"## Notes\n\n- {shallow_note(shallow, own)}" in forge(world, home, *args, clones=listed)[1]
 
 
 def test_a_full_clone_listed_after_a_shallow_one_is_the_one_used(world: World, home: Path) -> None:
-    shallow = shallow_history(world)
+    shallow = shallow_history(world, 2)
 
-    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=[*shallow, *local(world)])
+    code, data = report(
+        world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=[str(world.root / "shallow/*/*"), *local(world)]
+    )
 
     assert code == 0
     assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("ok", 1, 1.0, 1)]
+    assert data["notes"] == [shallow_note(shallow, world.root / "dev/acme/app")]
     assert not (home / ".local/state/forge/outcomes").exists()  # nothing cloned: the developer's full clone served
+
+
+def test_a_shallow_clone_listed_after_a_full_one_is_left_alone(world: World, home: Path) -> None:
+    shallow_history(world, 2)
+
+    code, data = report(
+        world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=[*local(world), str(world.root / "shallow/*/*")]
+    )
+
+    assert code == 0 and data["notes"] == []  # the first usable clone won: nothing was passed over
+
+
+def test_a_shallow_clone_in_forges_own_directory_is_refused(world: World, home: Path) -> None:
+    shallow_history(world, 2)
+    own = home / ".local/state/forge/outcomes/repos/acme__app.git"
+    own.parent.mkdir(parents=True)
+    world.git(world.root, "clone", "--quiet", "--bare", "--depth", "2", f"file://{world.hub}/acme/app.git", str(own))
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18")
+
+    assert code == 1
+    (entry,) = cast(list[Json], data["unavailable"])
+    assert entry["reason"] == f"no-clone: {own} is a shallow clone: remove it, and forge clones acme/app in full"
 
 
 def test_a_fix_commit_missing_even_after_the_fetch_is_reported(world: World, home: Path) -> None:

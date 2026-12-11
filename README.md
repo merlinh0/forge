@@ -170,7 +170,7 @@ A fix is attributed with the method of the review eval: `git blame` at the fix's
 
 A fix that could not be attributed is a gap, never a zero: the report lists its repository with the reason and the exit code is 1; the report is still printed. Any other failure stops the run with GitHub's status and body, after a transient error (a 5xx, a timeout, a rate limit) was retried three times.
 
-forge reuses a clone from `clones` when its `origin` is the repository, and otherwise keeps a bare clone in `~/.local/state/forge/outcomes/repos/`. A shallow clone is never reused: git blames every line older than its boundary on the boundary commit, so forge skips it, says so on stderr, and uses the next clone listed or its own full clone. It fetches a clone only when a fix's commit is missing, as the account that merged there. The search is cut into half-month queries so that none reaches GitHub's 1000-result cap, and the run fails if one would.
+forge reuses a clone from `clones` when its `origin` is the repository, and otherwise keeps a bare clone in `~/.local/state/forge/outcomes/repos/`. A shallow clone is never blamed in: git blames every line older than its boundary on the boundary commit. forge passes over it, takes the next clone listed or its own full clone, and says which in the report's notes (`## Notes`, or `notes` in JSON). It fetches a clone only when a fix's commit is missing, as the account that merged there. The search is cut into half-month queries so that none reaches GitHub's 1000-result cap, and the run fails if one would.
 
 ## Development
 
