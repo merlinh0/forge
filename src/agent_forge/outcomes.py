@@ -351,7 +351,11 @@ def origin_repo(url: str) -> str | None:
 
 
 def local_clones(host: Host, home: Path, patterns: Sequence[str]) -> dict[str, Path]:
-    """The local clones the profile lists, by the lower-cased owner/name of their `origin`. The first one listed wins."""
+    """The local clones the profile lists, by the lower-cased owner/name of their `origin`. The first usable one wins.
+
+    A shallow clone is never used: git blames every line older than its boundary on the boundary commit, a plausible and
+    wrong suspect. forge skips it, says so, and keeps its own full clone of that repo instead.
+    """
     found: dict[str, Path] = {}
     for pattern in patterns:
         for candidate in sorted(glob.glob(str(home / pattern[2:]) if pattern.startswith("~/") else pattern)):
@@ -359,8 +363,14 @@ def local_clones(host: Host, home: Path, patterns: Sequence[str]) -> dict[str, P
             if not ((path / ".git").exists() or ((path / "HEAD").is_file() and (path / "objects").is_dir())):
                 continue
             done = git(host, path, "config", "--get", "remote.origin.url")
-            if done.code == 0 and (repo := origin_repo(done.out)):
-                found.setdefault(repo.lower(), path)
+            if done.code != 0 or not (repo := origin_repo(done.out)):
+                continue
+            shallow = git(host, path, "rev-parse", "--is-shallow-repository")
+            if shallow.out.strip() != "false":
+                why = "a shallow clone" if shallow.out.strip() == "true" else f"unverifiable ({_reason(shallow)})"
+                host.log(f"not using {path}: {why}, and blame would stop at its boundary")
+                continue
+            found.setdefault(repo.lower(), path)
     return found
 
 
