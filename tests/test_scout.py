@@ -284,7 +284,26 @@ def test_runs_omp_could_not_start_are_reported_not_judged(world: World) -> None:
 
     [report] = world.items("report")
     assert "FAILED" in str(report["title"]) and "2/2 runs did not run (omp exit [1])" in str(report["body"])
+    assert "it stays unseen and runs again next time" in str(report["body"])
     assert world.items("model-role") == []
+    assert world.seen() == {"anthropic/base"}  # no verdict, so not seen: a provider outage must not hide a model for good
+
+
+def test_a_model_omp_could_not_start_is_tried_again_by_the_next_run(world: World) -> None:
+    seed(world, "anthropic/base")
+    world.solves = {"anthropic/base:medium": 1, "anthropic/new:medium": 1}
+    world.cost = {"anthropic/new:medium": 0.05}  # half the baseline's $0.10 a run: worth a proposal once it is judged
+    world.omp_exit = {"anthropic/new:medium": 1}
+    assert world.go() == 1
+    first = list(world.omp_models)
+
+    world.omp_exit = {}  # the credentials were renewed
+    assert world.go() == 0
+
+    assert first == ["anthropic/base:medium"] * 2 + ["anthropic/new:medium"] * 2
+    assert world.omp_models[len(first) :] == ["anthropic/new:medium"] * 2  # the baseline is reused, the candidate runs again
+    assert world.seen() == {"anthropic/base", "anthropic/new"}  # judged this time
+    assert [i["title"] for i in world.items("model-role")] == ["balanced: anthropic/base:medium → anthropic/new:medium"]
 
 
 def test_a_failing_report_command_is_visible_and_the_model_stays_unseen(world: World) -> None:

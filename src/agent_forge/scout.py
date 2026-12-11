@@ -393,22 +393,21 @@ def _candidate(
     if len(results) < planned:
         outcome.note = f"cut off by the budget after {len(results)}/{planned} runs; it stays unseen and runs again next time"
         return outcome
-    seen.add(model.selector)  # attempted in full: a model that cannot run is reported below, not retried every week
     if not complete(results, suite, cfg.arm, arg):
+        # No verdict, so not seen: an outage or an expired login would otherwise hide the model for good.
         codes = sorted({r.omp_exit for r in results if not bench.ran(r)})
         outcome.status, outcome.note = (
             "not evaluated",
             f"{sum(not bench.ran(r) for r in results)}/{planned} runs did not run (omp exit {codes}); "
-            "see omp.log in the work directories",
+            "see omp.log in the work directories; it stays unseen and runs again next time",
         )
-        write_seen(ctx.state_dir, seen)
         return outcome
     try:
         outcome.metrics = _metrics(ctx, cfg, file)
     except (ScoutError, PluginError) as e:
-        outcome.status, outcome.note = "not evaluated", f"report command failed: {e}"
-        seen.discard(model.selector)  # no verdict yet: try again
+        outcome.status, outcome.note = "not evaluated", f"report command failed: {e}; it stays unseen and runs again next time"
         return outcome
+    seen.add(model.selector)  # judged: from here a crash reruns the model and the item id is the same
     good, why = better(outcome.metrics, baseline)
     if not good:
         outcome.status, outcome.note = "not better", why
