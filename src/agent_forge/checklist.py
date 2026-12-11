@@ -538,13 +538,20 @@ def _opens_hunk(next_two: list[str]) -> bool:
 
 
 def parse_diff(text: str) -> Change:
-    """Changed files and added lines of a git-style unified diff. Text before the first file header is ignored."""
+    """Changed files and added lines of a git-style unified diff.
+
+    A line is read only where the format has it: `rename to` and `copy to` in the header that follows `diff --git`, an `@@`
+    line right after `+++` or another hunk. Any other text is skipped, so a commit message before a diff, or between the
+    patches of a mailbox, can say anything.
+    """
     paths: dict[str, None] = {}
     added: list[str] = []
     lines = _lines(text)
     old = new = 0  # lines the current hunk still has to give
     header: str | None = None  # from `diff --git` or `rename to`: the path, unless ---/+++ lines name it
     minus: str | None = None
+    # "header": from `diff --git` to its --- line, where rename and copy lines are read. "hunks": from +++ on, where @@ is.
+    where: Literal["text", "header", "hunks"] = "text"
     for k, line in enumerate(lines):
         if old > 0 or new > 0:
             if line.startswith("+"):
@@ -557,17 +564,20 @@ def parse_diff(text: str) -> Change:
         elif line.startswith("diff --git "):
             if header:
                 paths[header] = None
-            header, minus = _header_path(line[11:]), None
-        elif line.startswith(("rename to ", "copy to ")):
+            header, minus, where = _header_path(line[11:]), None, "header"
+        elif where == "header" and line.startswith(("rename to ", "copy to ")):
             header = _path(line.split(" to ", 1)[1], prefixed=False)
         elif line.startswith("--- ") and _opens_hunk(lines[k + 1 : k + 3]):
-            minus = _path(line[4:])
+            minus, where = _path(line[4:]), "text"
         elif line.startswith("+++ ") and minus is not None:
             plus = _path(line[4:])
             paths[minus if plus == "/dev/null" else plus] = None
             header = minus = None
-        elif found := _HUNK.match(line):
+            where = "hunks"
+        elif where == "hunks" and (found := _HUNK.match(line)):
             old, new = (1 if n is None else int(n) for n in found.groups())
+        elif (where == "hunks" and not line.startswith("\\")) or (where == "header" and not line):
+            where = "text"  # the diff is over: a signature or the next mail follows (git's header lines are never blank)
     if header:
         paths[header] = None
     return Change(tuple(paths), tuple(added))

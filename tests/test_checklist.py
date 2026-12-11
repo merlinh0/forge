@@ -356,6 +356,88 @@ def test_a_hunk_with_more_lines_than_its_header_says_does_not_swallow_the_next_f
     assert checklist.parse_diff(edited) == Change(("first.ts", "second.ts"), ("added",))
 
 
+MAILBOX = """\
+From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001
+From: A U Thor <a@example.com>
+Subject: [PATCH 1/3] feat: clipboard
+
+copy to clipboard now works
+rename to the new name
+@@ -1 +1 @@
++a message line that looks added
+
+---
+ bin/tool    | 0
+ src/copy.ts | 0
+ 2 files changed, 0 insertions(+), 0 deletions(-)
+
+diff --git a/src/orig.ts b/src/copy.ts
+similarity index 100%
+copy from src/orig.ts
+copy to src/copy.ts
+diff --git a/bin/tool b/bin/tool
+old mode 100644
+new mode 100755
+@@ -1 +1 @@
++a mode change has no hunk
+--\x20
+2.39.0
+
+From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001
+From: A U Thor <a@example.com>
+Subject: [PATCH 2/3] fix: clipboard again
+
+copy to clipboard works again
+rename to something else
+@@ -5 +5 @@
++another message line that looks added
+
+---
+ app/clip.ts | 2 +-
+
+diff --git a/app/clip.ts b/app/clip.ts
+index 1111111..2222222 100644
+--- a/app/clip.ts
++++ b/app/clip.ts
+@@ -1 +1 @@
+-old
++new
+--\x20
+2.39.0
+
+From 3333333333333333333333333333333333333333 Mon Sep 17 00:00:00 2001
+From: A U Thor <a@example.com>
+Subject: [PATCH 3/3] fix: and again
+
+copy to clipboard works once more
+@@ -9 +9 @@
++a third message line that looks added
+
+---
+ app/second.ts | 2 +-
+
+diff --git a/app/second.ts b/app/second.ts
+index 3333333..4444444 100644
+--- a/app/second.ts
++++ b/app/second.ts
+@@ -2 +2 @@
+-x
++y
+--\x20
+2.39.0
+
+"""
+
+
+def test_a_message_is_not_read_as_diff_lines_before_a_diff_or_between_the_patches_of_a_mailbox() -> None:
+    change = checklist.parse_diff(MAILBOX)
+
+    # `copy to` and `rename to` count in a file's header only, `@@` after a `+++` line or a hunk only. Message 2 follows a
+    # header with no ---/+++ lines (where a blank line ends the header), message 3 follows a hunk (where other text ends it).
+    assert change.paths == ("src/copy.ts", "bin/tool", "app/clip.ts", "app/second.ts")
+    assert change.added == ("new", "y")
+
+
 @pytest.fixture
 def rule(tmp_path: Path) -> Callable[..., Item]:
     def make(item_id: str, paths: list[str] | None = None, diff: list[str] | None = None, repos: list[str] | None = None) -> Item:
@@ -514,6 +596,22 @@ def test_git_change_keeps_a_lone_cr_and_other_separators_inside_their_line(repo:
             "in a name with a CR",
         ]
     )
+
+
+def test_a_mailbox_made_by_git_is_read_for_its_diffs_and_not_its_messages(repo: Path) -> None:
+    message = "feat: x\n\ncopy to clipboard now works\nrename to the new name\n@@ -1 +1 @@\n+a message line that looks added\n"
+    git(repo, "mv", "app/edit.ts", "app/renamed.ts")  # a rename with no change: a header and nothing else
+    put(repo, "img/logo.png", b"\x89PNG\0\0binary")  # a binary file: a header and nothing else
+    put(repo, "app/keep.ts", "export const keep = 1;\nexport const keep2 = 2;\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", message)
+    put(repo, "app/route.ts", "export const rows = db.find().limit(5);\nexport const more = 1;\n")
+    git(repo, "commit", "-qam", message)
+
+    change = checklist.parse_diff(git(repo, "format-patch", "--stdout", "HEAD~2"))
+
+    assert sorted(change.paths) == ["app/keep.ts", "app/renamed.ts", "app/route.ts", "img/logo.png"]
+    assert sorted(change.added) == ["export const keep2 = 2;", "export const more = 1;"]
 
 
 def test_git_change_with_an_unknown_base_says_what_git_said(repo: Path) -> None:
