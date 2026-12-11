@@ -60,6 +60,15 @@ def test_blank_context_counts_as_absent(tmp_path: Path) -> None:
         ('version = 1\n[claude]\nsettings = "x"\n', "expected a table"),
         ("version = 1\n[omp.settings]\nsince = 2026-01-01\n", "since must be a string, number, boolean, array or table"),
         ('version = 1\n[omp.settings]\n"a#b" = 1\n', "'a#b' is not an omp setting key"),
+        ("version = 1\n[outcomes]\n", "accounts must be a list of non-empty strings"),
+        ("version = 1\n[outcomes]\naccounts = []\n", "accounts must list at least one GitHub login"),
+        ('version = 1\n[outcomes]\naccounts = ["me", "ME"]\n', "accounts lists a login twice"),
+        ('version = 1\n[outcomes]\naccounts = ["me merged:2020"]\n', "is not a GitHub login"),
+        ('version = 1\n[outcomes]\naccounts = ["me"]\ntimezone = "Mars/Olympus"\n', "timezone must be an IANA name"),
+        ('version = 1\n[outcomes]\naccounts = ["me"]\ntimezone = 1\n', "timezone must be an IANA name"),
+        ('version = 1\n[outcomes]\naccounts = ["me"]\nclones = "~/x"\n', "clones must be a list of non-empty strings"),
+        ('version = 1\n[outcomes]\naccounts = ["me"]\nretries = 3\n', "unknown key.s. retries"),
+        ("version = 1\noutcomes = 3\n", "expected a table"),
         ("version = \n", "forge.toml"),
     ],
 )
@@ -76,3 +85,16 @@ def test_missing_profile_points_to_init(tmp_path: Path) -> None:
 def test_hooks_cannot_be_owned_through_claude_settings(tmp_path: Path) -> None:
     with pytest.raises(ProfileError, match="`hooks` cannot be set here"):
         load(write_profile(tmp_path, {"forge.toml": "version = 1\n[claude.settings]\nhooks = { Stop = [] }\n"}))
+
+
+def test_loads_the_outcomes_table(tmp_path: Path) -> None:
+    toml = 'version = 1\n[outcomes]\naccounts = ["me", "sasha"]\nclones = ["~/code/*"]\ntimezone = "Europe/Paris"\n'
+    outcomes = load(write_profile(tmp_path, {"forge.toml": toml})).outcomes
+    assert outcomes is not None
+    assert (outcomes.accounts, outcomes.clones, outcomes.timezone.key) == (("me", "sasha"), ("~/code/*",), "Europe/Paris")
+
+
+def test_outcomes_default_to_utc_and_are_absent_without_their_table(tmp_path: Path) -> None:
+    assert load(write_profile(tmp_path / "bare", {})).outcomes is None
+    outcomes = load(write_profile(tmp_path / "accounts", {"forge.toml": 'version = 1\n[outcomes]\naccounts = ["me"]\n'})).outcomes
+    assert outcomes is not None and (outcomes.clones, outcomes.timezone.key) == ((), "UTC")

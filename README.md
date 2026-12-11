@@ -110,6 +110,7 @@ forge only changes what it owns.
 | `forge sync [--dry-run] [--force]` | Installs the profile into every harness. |
 | `forge doctor [--repo PATH]` | Checks the profile, the harness CLIs and drift, and exits 1 when they are out of sync. `--repo` lists the repository's instruction files and which harness loads each one. |
 | `forge bench init \| run \| report` | Measures what a tool changes before you adopt it (below). |
+| `forge outcomes [--since DAY] [--until DAY] [--format md\|json]` | Reports how often merged PRs needed a fix, and which PR introduced each fixed bug (below). |
 
 ## Bench
 
@@ -138,6 +139,38 @@ Each run starts from a fresh copy of the task: its own git repository, its own s
 - lines changed.
 
 Runs are interleaved across arms, so a slow provider hits every arm alike. Results are appended run by run, so an interrupted bench keeps what finished. The report shows medians per arm and deltas against the baseline; a run omp could not start (a bad flag, a missing path) is left out and listed. With a few runs per arm the deltas are noisy: trust a difference only when it holds across repeats and tasks. When a tool earns its place, set its `status` to `adopted` and point `evidence` at the results file.
+
+## Outcomes
+
+`forge outcomes` measures what happens after merge. For the GitHub accounts in `[outcomes]` it reads their merged pull requests and reports, per ISO week and per repository: PRs merged, fixes (title starts with `fix`) and their share, reverts (title starts with `revert`), and for each fix the earlier PR that introduced the bug.
+
+```toml
+[outcomes]
+accounts = ["merlin-naboo", "merlinh0"]  # GitHub logins, each logged in to gh (`gh auth login`)
+clones = ["~/code/*"]                    # optional: clones to reuse, paths or globs, matched to their repository by `origin`
+timezone = "Europe/Paris"                # optional, default UTC: where days and ISO weeks begin
+```
+
+```sh
+forge outcomes                                                        # the last eight ISO weeks, as markdown tables
+forge outcomes --since 2026-01-01 --until 2026-12-10 --format json    # every fix, with its introducing PR
+```
+
+`--since` and `--until` are days in `timezone`, both included. `--until` defaults to today, `--since` to the Monday seven weeks before `--until`'s week.
+
+A fix is attributed with the method of the review eval: `git blame` at the fix's first parent over the lines the fix changed or deleted (tests, docs, lock and data files left out). The commit that owns most of them is the suspect; the PR that merged it is the introducing PR. Each fix gets a status:
+
+| Status | Meaning |
+|---|---|
+| `ok` | The introducing PR is one of the accounts'. |
+| `intro-other-author` | It is someone else's. |
+| `intro-direct-push` | The suspect commit came from no merged PR. |
+| `no-old-lines` | The fix only adds lines, or only touches tests, docs, lock and data files. |
+| `no-clone`, `commit-missing`, `blame-empty`, `lookup-failed` | Not attributed: no clone could be had, the clone lacks the fix's commit even after a fetch, git could not blame the lines, GitHub could not say which PR merged the suspect commit. |
+
+A fix that could not be attributed is a gap, never a zero: the report lists its repository with the reason and the exit code is 1; the report is still printed. Any other failure stops the run with GitHub's status and body, after a transient error (a 5xx, a timeout, a rate limit) was retried three times.
+
+forge reuses a clone from `clones` when its `origin` is the repository, and otherwise keeps a bare clone in `~/.local/state/forge/outcomes/repos/`. It fetches a clone only when a fix's commit is missing, as the account that merged there. The search is cut into half-month queries so that none reaches GitHub's 1000-result cap, and the run fails if one would.
 
 ## Development
 

@@ -1,0 +1,714 @@
+"""`forge outcomes` against a fake GitHub: `gh` is simulated, the git repositories are real ones built in a temp directory."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
+from pathlib import Path
+from typing import cast
+from zoneinfo import ZoneInfo
+
+import pytest
+from conftest import FORGE, FakeHarnesses, write_profile
+
+from agent_forge import outcomes
+from agent_forge.cli import Context, main
+from agent_forge.outcomes import Attribution, Done, OutcomesError, Pull
+
+ACCOUNTS = ("me", "sasha")  # the profile's accounts; each has a gh login whose token reads `token-<account>`
+Json = dict[str, object]
+
+
+@dataclass(frozen=True)
+class FakePull:
+    author: str
+    repo: str
+    number: int
+    title: str
+    merged_at: str  # UTC, as GitHub prints it
+    sha: str
+
+    def node(self) -> Json:
+        repository, commit = {"nameWithOwner": self.repo}, {"oid": self.sha}
+        return {
+            "number": self.number,
+            "title": self.title,
+            "mergedAt": self.merged_at,
+            "repository": repository,
+            "mergeCommit": commit,
+        }
+
+
+class World:
+    """GitHub in a temp directory: bare repositories that https://github.com/ URLs lead to, and a fake `gh`."""
+
+    page = 2  # search results per page, small so that every run pages
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.hub = root / "hub"
+        config = root / "gitconfig"
+        config.write_text(
+            f'[url "{self.hub}/"]\n\tinsteadOf = https://github.com/\n[user]\n\tname = t\n\temail = t@example.com\n'
+            "[init]\n\tdefaultBranch = main\n[diff]\n\tnoprefix = true\n[color]\n\tui = always\n",  # as a user may have set them
+            encoding="utf-8",
+        )
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(root / "home"),
+            "GIT_CONFIG_GLOBAL": str(config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "LC_ALL": "C",  # git's messages, as the tests read them
+        }
+        self.pulls: list[FakePull] = []  # what the search returns
+        self.commit_pulls: dict[tuple[str, str], list[Json]] = {}  # (repo, commit) -> the PRs GitHub lists for it
+        self.failures: list[Done] = []  # answers to the next `gh api` calls, before the normal ones
+        self.issue_count: int | None = None  # what the search claims to have found
+        self.queries: list[tuple[str, str, str]] = []  # (author, first day, last day) of each search, first page only
+        self.pages = 0
+        self.rest_calls: list[tuple[str, str]] = []
+        self.git_calls: list[list[str]] = []
+        self.clone_tokens: list[str] = []
+        self.sleeps: list[float] = []
+
+    # --- real git ---------------------------------------------------------------------------------
+
+    def git(self, cwd: Path, *args: str) -> str:
+        done = subprocess.run(["git", *args], cwd=cwd, env=self.env, capture_output=True, text=True, check=True)
+        return done.stdout.strip()
+
+    def repo(self, name: str, where: str = "dev") -> Path:
+        """A new repository on the fake GitHub, and a developer's clone of it under `where`."""
+        remote = self.hub / f"{name}.git"
+        remote.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.root, "init", "--quiet", "--bare", str(remote))
+        clone = self.root / where / name
+        clone.parent.mkdir(parents=True, exist_ok=True)
+        self.git(self.root, "clone", "--quiet", f"https://github.com/{name}.git", str(clone))
+        return clone
+
+    def commit(self, clone: Path, message: str, files: Mapping[str, str | None]) -> str:
+        """Writes the files (None deletes), commits and pushes to the fake GitHub; the commit's sha."""
+        for name, text in files.items():
+            path = clone / name
+            if text is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+        self.git(clone, "add", "--all")
+        self.git(clone, "commit", "--quiet", "--message", message)
+        self.git(clone, "push", "--quiet", "origin", "HEAD:main")
+        return self.git(clone, "rev-parse", "HEAD")
+
+    # --- the fake GitHub ----------------------------------------------------------------------------
+
+    def pull(self, author: str, repo: str, number: int, title: str, merged_at: str, sha: str | None = None) -> None:
+        self.pulls.append(FakePull(author, repo, number, title, merged_at, sha or f"{number:040x}"))
+
+    def answer(self, repo: str, sha: str, pr: tuple[int, str, str, str] | None = None) -> None:
+        """What `commits/<sha>/pulls` lists: one merged PR (number, title, merged_at, author), or none for a direct push."""
+        found: list[Json] = []
+        if pr:
+            found.append({"number": pr[0], "title": pr[1], "merged_at": pr[2], "user": {"login": pr[3]}})
+        self.commit_pulls[(repo, sha)] = found
+
+    def spawn(self, argv: Sequence[str], env: Mapping[str, str], timeout: float) -> Done:
+        if argv[0] == "git":
+            self.git_calls.append(list(argv))
+            if "clone" in argv:
+                self.clone_tokens.append(env.get("GH_TOKEN", ""))
+            done = subprocess.run(list(argv), env=dict(env), capture_output=True, text=True, check=False)
+            return Done(done.returncode, done.stdout, done.stderr)
+        assert argv[0] == "gh", argv
+        match list(argv[1:]):
+            case ["auth", "token", "-u", account]:
+                return (
+                    Done(0, f"token-{account}\n", "")
+                    if account in ACCOUNTS
+                    else Done(1, "", f"no oauth token found for {account}")
+                )
+            case ["api", *args]:
+                return self.failures.pop(0) if self.failures else self.api(args, env["GH_TOKEN"])
+            case _:
+                raise AssertionError(f"unexpected gh call {list(argv)}")
+
+    def api(self, args: list[str], token: str) -> Done:
+        if args[0] == "graphql":
+            fields = {key: value for key, _, value in (a.partition("=") for a in args[1:] if a != "-f")}
+            return self.search(fields["q"], fields.get("c"), token)
+        match = re.fullmatch(r"repos/(\S+)/commits/([0-9a-f]{40})/pulls\?per_page=100", args[0])
+        assert match, args
+        repo, sha = match.groups()
+        assert token in {f"token-{p.author}" for p in self.pulls if p.repo == repo}, "asked as an account with no PR in the repo"
+        self.rest_calls.append((repo, sha))
+        found = self.commit_pulls.get((repo, sha))
+        if found is None:
+            return Done(1, '{"message":"Not Found","status":"404"}', "gh: Not Found (HTTP 404)")
+        return Done(0, json.dumps(found), "")
+
+    def search(self, query: str, cursor: str | None, token: str) -> Done:
+        match = re.fullmatch(r"author:(\S+) is:pr is:merged merged:(\d{4}-\d\d-\d\d)\.\.(\d{4}-\d\d-\d\d)", query)
+        assert match, query
+        author, first, last = match.groups()
+        assert token == f"token-{author}"
+        self.pages += 1
+        if cursor is None:
+            self.queries.append((author, first, last))
+        hits = [p for p in self.pulls if p.author == author and first <= p.merged_at[:10] <= last]  # UTC days, both included
+        start = int(cursor or 0)
+        nodes = [p.node() for p in hits[start : start + self.page]]
+        end = start + len(nodes)
+        page = {"hasNextPage": end < len(hits), "endCursor": str(end)}
+        count = len(hits) if self.issue_count is None else self.issue_count
+        return Done(0, json.dumps({"data": {"search": {"issueCount": count, "pageInfo": page, "nodes": nodes}}}), "")
+
+    def host(self) -> outcomes.Host:
+        return outcomes.Host(self.spawn, self.env, self.sleeps.append, lambda _: None)
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> World:
+    return World(tmp_path)
+
+
+def forge(
+    world: World, home: Path, *args: str, clones: Sequence[str] = (), accounts: Sequence[str] = ACCOUNTS
+) -> tuple[int, str]:
+    """`forge outcomes` with a profile listing the accounts and clones: (exit code, what it printed)."""
+    toml = f"version = 1\n[outcomes]\naccounts = {json.dumps(list(accounts))}\nclones = {json.dumps(list(clones))}\n"
+    write_profile(home / ".config/forge/profile", {"forge.toml": toml + 'timezone = "Europe/Paris"\n'})
+    lines: list[str] = []
+    fake = FakeHarnesses()
+    ctx = Context(world.env, home, fake.run, fake.has_cli, lines.append, FORGE, spawn=world.spawn, sleep=world.sleeps.append)
+    return main(["outcomes", *args], ctx), "\n".join(lines)
+
+
+def report(world: World, home: Path, *args: str, clones: Sequence[str] = ()) -> tuple[int, Json]:
+    code, text = forge(world, home, "--format", "json", *args, clones=clones)
+    return code, cast(Json, json.loads(text))
+
+
+def numbered(prefix: str, changes: Mapping[int, str] | None = None) -> str:
+    """Ten lines `prefix1` to `prefix10`, some replaced by number."""
+    return "".join(f"{(changes or {}).get(i, f'{prefix}{i}')}\n" for i in range(1, 11))
+
+
+def build_app(world: World) -> dict[str, str]:
+    """acme/app: one commit per PR. Returns the commits by name."""
+    app = world.repo("acme/app")
+    app_ts = {9: "a9-direct"}
+    commits = {"base": world.commit(app, "feat: base", {"src/app.ts": numbered("a"), "README.md": "docs\n"})}
+    commits["direct"] = world.commit(app, "wip", {"src/app.ts": numbered("a", app_ts)})  # pushed without a PR
+    commits["parser"] = world.commit(app, "feat: parser", {"src/parse.ts": numbered("p")})
+    commits["lexer"] = world.commit(app, "feat: lexer", {"src/lex.ts": numbered("l")})
+    commits["fix-lexer"] = world.commit(app, "fix: lexer crash", {"src/lex.ts": numbered("l", {4: "l4-fixed", 5: "l5-fixed"})})
+    app_ts[5] = "a5-fixed"
+    parse_ts = {2: "p2-fixed", 3: "p3-fixed"}
+    commits["fix-parser"] = world.commit(
+        app, "fix: parser crash", {"src/parse.ts": numbered("p", parse_ts), "src/app.ts": numbered("a", app_ts)}
+    )
+    app_ts[6] = "a6-fixed"
+    commits["fix-default"] = world.commit(app, "fix: wrong default", {"src/app.ts": numbered("a", app_ts)})
+    app_ts[9] = "a9-fixed"
+    commits["fix-direct"] = world.commit(app, "Fix: direct push line", {"src/app.ts": numbered("a", app_ts)})
+    commits["fix-docs"] = world.commit(app, "fix: docs", {"README.md": "docs v2\n"})
+    guarded = numbered("p", parse_ts).splitlines(keepends=True)
+    guarded.insert(7, "guard\n")  # between p7 and p8: a hunk that only inserts
+    commits["fix-guard"] = world.commit(app, "fix: guard", {"src/parse.ts": "".join(guarded)})
+    commits["later"] = world.commit(app, "feat: later", {"src/later.ts": "later\n"})
+    commits["revert"] = world.commit(app, "Revert feat: later", {"src/later.ts": None})
+    return commits
+
+
+def build_world(world: World) -> dict[str, str]:
+    """Window 2026-01-12 to 2026-01-25 in Europe/Paris (UTC+1): two weeks, three repos, every attribution status."""
+    commits = build_app(world)
+    pulls = [
+        (3, "feat: lexer", "2026-01-13T09:00:00Z", "lexer"),
+        (4, "fix: lexer crash", "2026-01-14T09:00:00Z", "fix-lexer"),
+        (5, "fix: parser crash", "2026-01-15T09:00:00Z", "fix-parser"),
+        (6, "fix: wrong default", "2026-01-16T09:00:00Z", "fix-default"),
+        (7, "Fix: direct push line", "2026-01-19T09:00:00Z", "fix-direct"),
+        (8, "fix: docs", "2026-01-20T09:00:00Z", "fix-docs"),
+        (9, "fix: guard", "2026-01-21T09:00:00Z", "fix-guard"),
+        (10, "feat: later", "2026-01-22T09:00:00Z", "later"),
+        (11, 'Revert "feat: later"', "2026-01-23T09:00:00Z", "revert"),
+        (2, "feat: parser", "2026-01-05T10:00:00Z", "parser"),  # before the window: the search never returns it
+    ]
+    for number, title, merged_at, name in pulls:
+        world.pull("me", "acme/app", number, title, merged_at, commits[name])
+    world.pull("me", "acme/app", 20, "chore: before", "2026-01-11T22:59:59Z")  # Sunday 23:59:59 in Paris: out
+    world.pull("me", "acme/app", 21, "chore: first second", "2026-01-11T23:00:00Z")  # Monday 00:00:00: in
+    world.pull("me", "acme/app", 22, "chore: last second", "2026-01-25T22:59:59Z")  # Sunday 23:59:59: in
+    world.pull("me", "acme/app", 23, "chore: after", "2026-01-25T23:00:00Z")  # Monday 00:00:00: out
+    world.answer("acme/app", commits["base"], (1, "feat: base", "2025-12-01T10:00:00Z", "alice"))
+    world.answer("acme/app", commits["direct"])
+    world.answer("acme/app", commits["parser"], (2, "feat: parser", "2026-01-05T10:00:00Z", "me"))
+
+    lib = world.repo("acme/lib", where="scratch")  # the profile lists no clone of it: forge keeps its own
+    first = world.commit(lib, "feat: lib", {"lib.ts": numbered("x")})
+    fix = world.commit(lib, "fix: lib bug", {"lib.ts": numbered("x", {3: "x3-fixed", 4: "x4-fixed"})})
+    world.pull("sasha", "acme/lib", 1, "feat: lib", "2026-01-14T10:00:00Z", first)
+    world.pull("sasha", "acme/lib", 2, "fix: lib bug", "2026-01-20T10:00:00Z", fix)
+    world.pull("me", "acme/gone", 1, "fix: gone", "2026-01-21T10:00:00Z")  # no repository behind it
+    return commits
+
+
+def table(data: Json, key: str, label: str) -> dict[str, Json]:
+    return {str(row[label]): row for row in cast(list[Json], data[key])}
+
+
+def attribution(row: Json) -> dict[str, int]:
+    return {status: n for status, n in cast(dict[str, int], row["attribution"]).items() if n}
+
+
+def outline(fix: Json) -> tuple[object, object, object, object]:
+    """(status, introducing PR number, share of the blamed lines, hunks blamed)"""
+    intro = cast(Json | None, fix["introduced_by"])
+    return fix["status"], None if intro is None else intro["number"], fix["share"], fix["ranges"]
+
+
+def local(world: World) -> list[str]:
+    return [str(world.root / "dev/*/*")]
+
+
+def test_weeks_repos_and_every_attribution_status(world: World, home: Path) -> None:
+    commits = build_world(world)
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-25", clones=local(world))
+
+    assert code == 1  # acme/gone could not be attributed: the report says so and the exit code too
+    assert data["window"] == {"since": "2026-01-12", "until": "2026-01-25", "timezone": "Europe/Paris"}
+    assert data["accounts"] == list(ACCOUNTS)
+    totals = cast(Json, data["totals"])
+    assert (totals["merged"], totals["fixes"], totals["fix_share"], totals["reverts"]) == (14, 8, 0.5714, 1)
+    assert attribution(totals) == {"ok": 4, "intro-other-author": 1, "intro-direct-push": 1, "no-old-lines": 1, "no-clone": 1}
+    weeks = table(data, "weeks", "week")
+    assert list(weeks) == ["2026-W03", "2026-W04"]
+    assert (weeks["2026-W03"]["merged"], weeks["2026-W03"]["fixes"], weeks["2026-W03"]["fix_share"]) == (6, 3, 0.5)
+    assert attribution(weeks["2026-W03"]) == {"ok": 2, "intro-other-author": 1}
+    assert (weeks["2026-W04"]["merged"], weeks["2026-W04"]["fixes"], weeks["2026-W04"]["reverts"]) == (8, 5, 1)
+    assert attribution(weeks["2026-W04"]) == {"ok": 2, "intro-direct-push": 1, "no-old-lines": 1, "no-clone": 1}
+    repos = table(data, "repos", "repo")
+    assert [(r, repos[r]["merged"], repos[r]["fixes"]) for r in repos] == [
+        ("acme/app", 11, 6),
+        ("acme/lib", 2, 1),
+        ("acme/gone", 1, 1),
+    ]
+    assert repos["acme/app"]["reverts"] == 1
+
+    fixes = {(f["repo"], f["number"]): f for f in cast(list[Json], data["fixes"])}
+    assert {k: outline(f) for k, f in fixes.items()} == {
+        ("acme/app", 4): ("ok", 3, 1.0, 1),  # the suspect is PR 3's merge commit, known from the search
+        ("acme/app", 5): ("ok", 2, 0.67, 2),  # 2 lines of PR 2, 1 of PR 1; PR 2 is outside the window: GitHub says who merged it
+        ("acme/app", 6): ("intro-other-author", 1, 1.0, 1),
+        ("acme/app", 7): ("intro-direct-push", None, 1.0, 1),
+        ("acme/app", 8): ("no-old-lines", None, None, None),  # README only
+        ("acme/app", 9): ("ok", 2, 1.0, 1),  # a pure insertion: its two neighbours share the blame
+        ("acme/lib", 2): ("ok", 1, 1.0, 1),
+        ("acme/gone", 1): ("no-clone", None, None, None),
+    }
+    assert fixes[("acme/app", 4)]["days_to_fix"] == 1
+    assert fixes[("acme/app", 5)]["days_to_fix"] == 9
+    assert fixes[("acme/app", 4)]["commit"] == commits["lexer"]
+    assert fixes[("acme/app", 5)]["week"] == "2026-W03"
+
+    # Half-month searches over the window plus a day each side, one set per account; every query paged to its end.
+    assert world.queries == [
+        (a, f, last) for a in ACCOUNTS for f, last in (("2026-01-10", "2026-01-15"), ("2026-01-16", "2026-01-26"))
+    ]
+    assert world.pages > len(world.queries)
+    # One GitHub lookup per suspect commit that is not a PR of the window, however many fixes blame it.
+    assert sorted(world.rest_calls) == sorted(("acme/app", commits[name]) for name in ("base", "direct", "parser"))
+    # The local clone of acme/app was reused; acme/lib got a bare clone, made as its own account.
+    assert (home / ".local/state/forge/outcomes/repos/acme__lib.git/HEAD").is_file()
+    assert world.clone_tokens == [
+        "token-me",
+        "token-sasha",
+    ]  # acme/gone (refused) then acme/lib, each as the account that merged there
+
+
+def test_a_repo_that_cannot_be_cloned_is_listed_and_never_counted_as_zero(world: World, home: Path) -> None:
+    world.pull("me", "acme/gone", 1, "feat: something", "2026-01-13T09:00:00Z")
+    world.pull("me", "acme/gone", 2, "fix: something", "2026-01-14T09:00:00Z")
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18")
+
+    assert code == 1
+    gone = table(data, "repos", "repo")["acme/gone"]
+    assert (gone["merged"], gone["fixes"], attribution(gone)) == (2, 1, {"no-clone": 1})
+    (entry,) = cast(list[Json], data["unavailable"])
+    assert (entry["repo"], entry["fixes"]) == ("acme/gone", 1)
+    assert str(entry["reason"]).startswith("no-clone: git clone of acme/gone failed: fatal: ")  # git's own words are kept
+    text = forge(world, home, "--since", "2026-01-12", "--until", "2026-01-18")[1]
+    assert "## Not attributed: a gap, not a zero" in text and "- acme/gone: 1 fix(es). no-clone:" in text
+
+
+def test_markdown_tables(world: World, home: Path) -> None:
+    build_world(world)
+
+    code, text = forge(world, home, "--since", "2026-01-12", "--until", "2026-01-25", clones=local(world))
+
+    assert code == 1
+    lines = text.splitlines()
+    assert lines[0] == "# Outcomes 2026-01-12 to 2026-01-25 (Europe/Paris)"
+    assert "| all | 14 | 8 | 57.1% | 1 | 4 | 1 | 1 | 1 | 1 |" in lines
+    assert "| 2026-W03 (2026-01-12) | 6 | 3 | 50.0% | 0 | 2 | 1 | 0 | 0 | 0 |" in lines
+    assert "| 2026-W04 (2026-01-19) | 8 | 5 | 62.5% | 1 | 2 | 0 | 1 | 1 | 1 |" in lines
+    assert "| acme/app | 11 | 6 | 54.5% | 1 | 3 | 1 | 1 | 1 | 0 |" in lines
+
+
+def test_a_stale_local_clone_is_fetched_once_and_a_complete_one_never(world: World, home: Path) -> None:
+    app = world.repo("acme/app")
+    world.commit(app, "feat: base", {"src/a.ts": numbered("a")})
+    feature = world.commit(app, "feat: a", {"src/b.ts": numbered("b")})
+    world.git(world.root, "clone", "--quiet", "https://github.com/acme/app.git", str(world.root / "stale/acme/app"))
+    fix = world.commit(app, "fix: b", {"src/b.ts": numbered("b", {2: "b2-fixed"})})  # the stale clone has not seen it
+    world.pull("me", "acme/app", 1, "feat: a", "2026-01-13T09:00:00Z", feature)
+    world.pull("me", "acme/app", 2, "fix: b", "2026-01-14T09:00:00Z", fix)
+
+    def fetches() -> list[list[str]]:
+        return [c for c in world.git_calls if "fetch" in c]
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=[str(world.root / "stale/*/*")])
+
+    assert code == 0
+    assert attribution(cast(Json, data["totals"])) == {"ok": 1}
+    assert len(fetches()) == 1 and str(world.root / "stale/acme/app") in fetches()[0]
+    report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=[str(world.root / "stale/*/*")])
+    assert len(fetches()) == 1
+    assert not (home / ".local/state/forge/outcomes").exists()  # a local clone was used: nothing cloned
+
+
+def test_a_fix_commit_missing_even_after_the_fetch_is_reported(world: World, home: Path) -> None:
+    world.repo("acme/app")
+    world.pull("me", "acme/app", 1, "fix: ghost", "2026-01-14T09:00:00Z", "9" * 40)
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 1
+    (fix,) = cast(list[Json], data["fixes"])
+    assert fix["status"] == "commit-missing" and "even after a fetch" in str(fix["detail"])
+
+
+def test_a_lookup_github_refuses_is_a_failed_fix_not_a_dropped_one(world: World, home: Path) -> None:
+    commits = build_world(world)
+    del world.commit_pulls[("acme/app", commits["direct"])]  # GitHub now answers 404 for it
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-25", clones=local(world))
+
+    assert code == 1
+    fixes = {f["number"]: f for f in cast(list[Json], data["fixes"]) if f["repo"] == "acme/app"}
+    assert (
+        fixes[7]["status"] == "lookup-failed"
+        and "HTTP 404" in str(fixes[7]["detail"])
+        and fixes[7]["commit"] == commits["direct"]
+    )
+    assert fixes[4]["status"] == "ok"  # the rest is unharmed
+    assert world.sleeps == []  # a 404 will not change: no retry
+    assert {u["repo"] for u in cast(list[Json], data["unavailable"])} == {"acme/app", "acme/gone"}
+
+
+def test_a_local_clone_that_cannot_be_fetched_is_unavailable(world: World, home: Path) -> None:
+    world.repo("acme/app")
+    shutil.rmtree(world.hub / "acme/app.git")  # the remote is gone
+    world.pull("me", "acme/app", 1, "fix: x", "2026-01-14T09:00:00Z", "9" * 40)
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 1
+    (entry,) = cast(list[Json], data["unavailable"])
+    assert str(entry["reason"]).startswith("no-clone: git fetch of acme/app in ") and "failed: fatal: " in str(entry["reason"])
+
+
+def test_an_interrupted_clone_is_discarded_not_mistaken_for_a_clone(world: World, home: Path) -> None:
+    lib = world.repo("acme/lib", where="scratch")
+    first = world.commit(lib, "feat: lib", {"lib.ts": numbered("x")})
+    fix = world.commit(lib, "fix: lib bug", {"lib.ts": numbered("x", {3: "x3-fixed"})})
+    world.pull("sasha", "acme/lib", 1, "feat: lib", "2026-01-13T09:00:00Z", first)
+    world.pull("sasha", "acme/lib", 2, "fix: lib bug", "2026-01-14T09:00:00Z", fix)
+    partial = home / ".local/state/forge/outcomes/repos/acme__lib.git.partial"
+    partial.mkdir(parents=True)
+    (partial / "junk").write_text("left by a clone that was killed")
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18")
+
+    assert code == 0 and attribution(cast(Json, data["totals"])) == {"ok": 1}
+    assert not partial.exists() and (partial.with_suffix("") / "HEAD").is_file()
+
+
+def test_a_git_failure_that_is_no_known_gap_stops_the_run(world: World) -> None:
+    repo = world.repo("acme/broken")
+    world.commit(repo, "feat: a", {"a.ts": "a\n"})
+    pull = Pull("acme/broken", 1, "fix: x", datetime(2026, 1, 14, tzinfo=UTC), "9" * 40, "me")
+
+    with pytest.raises(OutcomesError, match=r"git diff of 9999999999 in .* failed: fatal: "):
+        outcomes.blame_fix(world.host(), repo, pull)
+
+
+def test_a_fix_that_only_fills_an_empty_file_has_nothing_to_blame(world: World) -> None:
+    repo = world.repo("acme/empty")
+    world.commit(repo, "feat: empty", {"src/empty.ts": ""})
+    fix = world.commit(repo, "fix: fill", {"src/empty.ts": "x\n"})
+    pull = Pull("acme/empty", 1, "fix: fill", datetime(2026, 1, 14, tzinfo=UTC), fix, "me")
+
+    result = outcomes.blame_fix(world.host(), repo, pull)
+
+    assert isinstance(result, Attribution) and result.status == "blame-empty" and "has only 0 lines" in str(result.detail)
+
+
+def test_a_pure_insertion_weighs_half_a_line_on_each_neighbour(world: World) -> None:
+    repo = world.repo("acme/weights")
+    world.commit(repo, "feat: a", {"src/a.ts": numbered("a")})
+    world.commit(repo, "feat: b", {"src/b.ts": numbered("b")})
+    fix = world.commit(
+        repo,
+        "fix: both",
+        {"src/a.ts": numbered("a").replace("a2\n", "a2\ninserted\n"), "src/b.ts": numbered("b", {3: "b3-fixed", 4: "b4-fixed"})},
+    )
+    pull = Pull("acme/weights", 1, "fix: both", datetime(2026, 1, 14, tzinfo=UTC), fix, "me")
+
+    result = outcomes.blame_fix(world.host(), repo, pull)
+
+    # The insertion gives its two neighbours half a line each, one line in all; the two modified lines of b.ts count two.
+    assert result == outcomes.Blamed(world.git(repo, "rev-parse", "HEAD~1"), 0.67, 2)
+
+
+def test_old_ranges_survive_awkward_files(world: World) -> None:
+    repo = world.repo("acme/ranges")
+    sql = "-- drop me\nselect 1;\nselect 2;\nselect 3;\n"
+    world.commit(
+        repo,
+        "base",
+        {
+            "db/query.sql": sql,
+            "src/space name.ts": numbered("s"),
+            "src/ünï.ts": numbered("u"),
+            "src/gone.ts": numbered("g"),
+            "src/ins.ts": numbered("i"),
+            "src/a.test.ts": numbered("t"),
+            "tests/helper.ts": numbered("h"),
+            "README.md": "docs\n",
+            "package.json": "{}\n",
+        },
+    )
+    fix = world.commit(
+        repo,
+        "fix: all of it",
+        {
+            "db/query.sql": "select 1;\nselect 2;\nselect 4;\n",  # a removed `-- ` line reads `--- ` in the diff
+            "src/space name.ts": numbered("s", {2: "s2-fixed"}),
+            "src/ünï.ts": numbered("u", {3: "u3-fixed"}),
+            "src/gone.ts": None,
+            "src/ins.ts": numbered("i").replace("i2\n", "i2\ninserted\n"),
+            "src/new.ts": "added\n",
+            "src/a.test.ts": numbered("t", {1: "t1-fixed"}),
+            "tests/helper.ts": numbered("h", {1: "h1-fixed"}),
+            "README.md": "docs v2\n",
+            "package.json": '{"a": 1}\n',
+        },
+    )
+
+    assert outcomes.old_ranges(world.host(), repo, fix) == [
+        ("db/query.sql", 1, 1),
+        ("db/query.sql", 4, 1),
+        ("src/gone.ts", 1, 10),
+        ("src/ins.ts", 2, 0),
+        ("src/space name.ts", 2, 1),
+        ("src/ünï.ts", 3, 1),
+    ]
+
+
+def test_search_results_are_never_silently_cut(world: World, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    world.pull("me", "acme/app", 1, "feat: a", "2026-01-13T09:00:00Z")
+
+    world.issue_count = 1000  # the API serves 1000 at most, so a count that high means results are missing
+    assert forge(world, home, "--since", "2026-01-12", "--until", "2026-01-18")[0] == 2
+    assert "1000 results" in capsys.readouterr().err
+
+    world.issue_count = 2  # fewer nodes than the API counts: a result went missing
+    assert forge(world, home, "--since", "2026-01-12", "--until", "2026-01-18")[0] == 2
+    assert "1 results returned of 2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("failures", "code", "sleeps", "message"),
+    [
+        ([Done(1, '{"message":"Bad Gateway"}', "gh: Bad Gateway (HTTP 502)")] * 2, 0, [3.0, 6.0], ""),
+        ([Done(1, "", 'Get "https://api.github.com/graphql": net/http: TLS handshake timeout')], 0, [3.0], ""),
+        (
+            [Done(1, '{"message":"secondary rate limit"}', "gh: You have exceeded a secondary rate limit (HTTP 403)")],
+            0,
+            [3.0],
+            "",
+        ),
+        (
+            [Done(1, '{"message":"Bad Gateway"}', "gh: Bad Gateway (HTTP 502)")] * 4,
+            2,
+            [3.0, 6.0, 12.0],
+            "after 4 attempt(s): gh: Bad Gateway (HTTP 502)",
+        ),
+        (
+            [Done(1, '{"message":"Bad credentials"}', "gh: token-me is not valid (HTTP 401)")],
+            2,
+            [],
+            "gh: *** is not valid (HTTP 401) {",
+        ),
+    ],
+)
+def test_transient_errors_are_retried_a_bounded_number_of_times(
+    world: World,
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    failures: list[Done],
+    code: int,
+    sleeps: list[float],
+    message: str,
+) -> None:
+    world.pull("me", "acme/app", 1, "feat: a", "2026-01-13T09:00:00Z")
+    world.failures = failures
+
+    assert forge(world, home, "--since", "2026-01-12", "--until", "2026-01-18")[0] == code
+
+    assert world.sleeps == sleeps
+    assert message in capsys.readouterr().err  # the status and the body, with the token blanked
+
+
+def test_an_account_without_a_gh_login_stops_the_run(world: World, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert forge(world, home, accounts=["me", "ghost"])[0] == 2
+    assert "gh has no token for ghost (no oauth token found for ghost)" in capsys.readouterr().err
+
+
+def test_a_profile_without_outcomes_says_what_to_add(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    write_profile(home / ".config/forge/profile", {})
+    fake = FakeHarnesses()
+
+    assert main(["outcomes"], Context({}, home, fake.run, fake.has_cli, lambda _: None, FORGE)) == 2
+
+    assert "has no [outcomes] table" in capsys.readouterr().err
+
+
+def test_the_window_follows_the_profile_timezone_not_utc(world: World, home: Path) -> None:
+    for number, merged_at in enumerate(
+        ["2026-03-01T22:30:00Z", "2026-03-01T23:30:00Z", "2026-03-08T22:30:00Z", "2026-03-08T23:30:00Z"], 1
+    ):
+        world.pull("me", "acme/app", number, "feat: x", merged_at)
+
+    _, data = report(world, home, "--since", "2026-03-02", "--until", "2026-03-08")
+
+    assert [(w["week"], w["merged"]) for w in cast(list[Json], data["weeks"])] == [
+        ("2026-W10", 2)
+    ]  # Mon 00:30 .. Sun 23:30 Paris
+
+
+def test_an_empty_week_is_a_zero_without_a_share(world: World, home: Path) -> None:
+    world.pull("me", "acme/app", 1, "feat: x", "2026-03-04T09:00:00Z")
+
+    _, data = report(world, home, "--since", "2026-03-02", "--until", "2026-03-15")
+
+    weeks = table(data, "weeks", "week")
+    assert (weeks["2026-W11"]["merged"], weeks["2026-W11"]["fixes"], weeks["2026-W11"]["fix_share"]) == (0, 0, None)
+    assert weeks["2026-W10"]["fix_share"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("merged_at", "monday", "label"),
+    [
+        ("2026-03-01T23:30:00Z", date(2026, 3, 2), "2026-W10"),  # Sunday evening in UTC, Monday in Paris
+        ("2026-03-29T00:30:00Z", date(2026, 3, 23), "2026-W13"),  # before the clocks go forward
+        ("2026-03-29T22:30:00Z", date(2026, 3, 30), "2026-W14"),  # UTC+2 after it: already Monday
+        ("2026-10-25T22:30:00Z", date(2026, 10, 19), "2026-W43"),  # UTC+1 after the clocks go back: still Sunday
+        ("2026-10-25T23:30:00Z", date(2026, 10, 26), "2026-W44"),
+        ("2026-12-27T23:30:00Z", date(2026, 12, 28), "2026-W53"),
+        ("2027-01-03T23:30:00Z", date(2027, 1, 4), "2027-W01"),  # the ISO year, not the calendar year
+    ],
+)
+def test_weeks_are_iso_weeks_of_paris(merged_at: str, monday: date, label: str) -> None:
+    pull = Pull("o/r", 1, "feat: x", datetime.fromisoformat(merged_at), "0" * 40, "me")
+    week = outcomes.monday(pull, ZoneInfo("Europe/Paris"))
+    assert (week, outcomes.week_label(week)) == (monday, label)
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "expected"),
+    [
+        (date(2026, 1, 10), date(2026, 1, 26), [(date(2026, 1, 10), date(2026, 1, 15)), (date(2026, 1, 16), date(2026, 1, 26))]),
+        (
+            date(2025, 12, 31),
+            date(2026, 1, 16),
+            [(date(2025, 12, 31),) * 2, (date(2026, 1, 1), date(2026, 1, 15)), (date(2026, 1, 16),) * 2],
+        ),
+        (
+            date(2028, 2, 14),
+            date(2028, 3, 1),
+            [(date(2028, 2, 14), date(2028, 2, 15)), (date(2028, 2, 16), date(2028, 2, 29)), (date(2028, 3, 1),) * 2],
+        ),
+        (date(2026, 2, 16), date(2026, 3, 1), [(date(2026, 2, 16), date(2026, 2, 28)), (date(2026, 3, 1),) * 2]),
+        (date(2026, 5, 7), date(2026, 5, 7), [(date(2026, 5, 7),) * 2]),
+    ],
+)
+def test_half_months_cut_at_the_15th_and_month_ends(first: date, last: date, expected: list[tuple[date, date]]) -> None:
+    assert list(outcomes.half_months(first, last)) == expected
+
+
+def test_half_months_cover_every_day_once_in_searches_far_below_the_cap() -> None:
+    chunks = list(outcomes.half_months(date(2026, 1, 1), date(2026, 12, 31)))
+    assert sum((b - a).days + 1 for a, b in chunks) == 365 and all((b - a).days < 16 for a, b in chunks)
+    assert all(start == end + timedelta(days=1) for (_, end), (start, _) in pairwise(chunks))
+
+
+@pytest.mark.parametrize(
+    ("since", "until", "today", "expected"),
+    [
+        (None, None, date(2026, 12, 11), (date(2026, 10, 19), date(2026, 12, 11))),  # eight ISO weeks, the last one running
+        (None, date(2026, 12, 6), date(2026, 12, 11), (date(2026, 10, 12), date(2026, 12, 6))),
+        (date(2026, 1, 1), date(2026, 12, 10), date(2026, 12, 11), (date(2026, 1, 1), date(2026, 12, 10))),
+        (date(2026, 5, 7), None, date(2026, 5, 7), (date(2026, 5, 7), date(2026, 5, 7))),
+    ],
+)
+def test_the_default_window_is_eight_iso_weeks(
+    since: date | None, until: date | None, today: date, expected: tuple[date, date]
+) -> None:
+    assert outcomes.window(since, until, today) == expected
+
+
+def test_a_window_that_ends_before_it_starts_is_refused() -> None:
+    with pytest.raises(OutcomesError, match="--since 2026-02-01 is after --until 2026-01-31"):
+        outcomes.window(date(2026, 2, 1), date(2026, 1, 31), date(2026, 3, 1))
+
+
+@pytest.mark.parametrize(
+    ("url", "repo"),
+    [
+        ("https://github.com/naboo-team/naboo", "naboo-team/naboo"),
+        ("https://github.com/naboo-team/nabracadabra.git", "naboo-team/nabracadabra"),
+        ("https://github.com/o/my.repo.git", "o/my.repo"),
+        ("https://x-access-token:abc@github.com/o/r.git", "o/r"),
+        ("git@github.com:merlinh0/forge.git", "merlinh0/forge"),
+        ("ssh://git@github.com/merlinh0/forge.git", "merlinh0/forge"),
+        ("https://github.com/o/r/\n", "o/r"),
+        ("https://gitlab.com/o/r.git", None),
+        ("/srv/git/r.git", None),
+    ],
+)
+def test_a_clone_is_matched_to_its_repository_by_origin(url: str, repo: str | None) -> None:
+    assert outcomes.origin_repo(url) == repo
+
+
+def test_titles_that_count() -> None:
+    assert [outcomes.is_fix(t) for t in ("fix: a", "Fix(b): c", "  fix a", "feat: fix a", "prefix")] == [
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
+    assert [outcomes.is_revert(t) for t in ('Revert "x"', "revert: PR #1", "feat: revert x")] == [True, True, False]

@@ -16,11 +16,13 @@ text can point at files kept next to it (for example a knowledge/ directory).
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeVar, cast, get_args
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 Harness = Literal["omp", "claude"]
 Status = Literal["trial", "adopted", "retired"]
@@ -28,6 +30,7 @@ HARNESSES: tuple[Harness, ...] = get_args(Harness)
 STATUSES: tuple[Status, ...] = get_args(Status)
 PROFILE_FILE = "forge.toml"
 SCHEMA_VERSION = 1
+LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")  # a GitHub login: it ends up inside a search query
 
 
 class ProfileError(Exception):
@@ -48,6 +51,15 @@ class Plugin:
 
 
 @dataclass(frozen=True)
+class Outcomes:
+    """`[outcomes]`: what `forge outcomes` reads."""
+
+    accounts: tuple[str, ...]  # GitHub logins whose merged pull requests it counts; each is logged in to `gh`
+    clones: tuple[str, ...]  # local clones to reuse, as paths or globs; each is matched to its repository by `origin`
+    timezone: ZoneInfo  # where days and ISO weeks begin
+
+
+@dataclass(frozen=True)
 class Profile:
     root: Path
     context: str | None
@@ -58,6 +70,7 @@ class Profile:
     claude_settings: dict[str, object]
     # omp setting keys forge owns. A table value owns only its entries of that record setting, not the whole record.
     omp_settings: dict[str, object]
+    outcomes: Outcomes | None = None
 
 
 def load(root: Path) -> Profile:
@@ -70,7 +83,7 @@ def load(root: Path) -> Profile:
     except tomllib.TOMLDecodeError as e:
         raise ProfileError(f"{manifest}: {e}") from e
 
-    _only_keys(data, {"version", "plugin", "claude", "omp"}, str(manifest))
+    _only_keys(data, {"version", "plugin", "claude", "omp", "outcomes"}, str(manifest))
     if data.get("version") != SCHEMA_VERSION:
         raise ProfileError(f"{manifest}: version must be {SCHEMA_VERSION}, got {data.get('version')!r}")
     claude = _table(data.get("claude", {}), f"{manifest} [claude]")
@@ -82,6 +95,9 @@ def load(root: Path) -> Profile:
     omp = _table(data.get("omp", {}), f"{manifest} [omp]")
     _only_keys(omp, {"settings"}, f"{manifest} [omp]")
     omp_settings = _omp_settings(_table(omp.get("settings", {}), f"{manifest} [omp.settings]"), f"{manifest} [omp.settings]")
+    outcomes = None
+    if "outcomes" in data:
+        outcomes = _outcomes(_table(data["outcomes"], f"{manifest} [outcomes]"), f"{manifest} [outcomes]")
 
     entries = data.get("plugin", [])
     if not isinstance(entries, list):
@@ -103,6 +119,7 @@ def load(root: Path) -> Profile:
         plugins=plugins,
         claude_settings=settings,
         omp_settings=omp_settings,
+        outcomes=outcomes,
     )
 
 
@@ -166,3 +183,29 @@ def _children(directory: Path, keep: Callable[[Path], bool]) -> tuple[Path, ...]
     if not directory.is_dir():
         return ()
     return tuple(sorted(p for p in directory.iterdir() if not p.name.startswith(".") and keep(p)))
+
+
+def _strings(value: object, where: str) -> tuple[str, ...]:
+    items = cast(list[object], value) if isinstance(value, list) else None
+    if items is None or not all(isinstance(item, str) and item for item in items):
+        raise ProfileError(f"{where} must be a list of non-empty strings, got {value!r}")
+    return tuple(cast(list[str], items))
+
+
+def _outcomes(table: dict[str, object], where: str) -> Outcomes:
+    _only_keys(table, {"accounts", "clones", "timezone"}, where)
+    accounts = _strings(table.get("accounts"), f"{where}: accounts")
+    if not accounts:
+        raise ProfileError(f"{where}: accounts must list at least one GitHub login")
+    if bad := next((a for a in accounts if not LOGIN.fullmatch(a)), None):
+        raise ProfileError(f"{where}: accounts: {bad!r} is not a GitHub login")
+    if len({a.lower() for a in accounts}) != len(accounts):
+        raise ProfileError(f"{where}: accounts lists a login twice")
+    name = table.get("timezone", "UTC")
+    try:
+        zone = ZoneInfo(name) if isinstance(name, str) else None
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        zone = None
+    if zone is None:
+        raise ProfileError(f"{where}: timezone must be an IANA name such as Europe/Paris, got {name!r}")
+    return Outcomes(accounts=accounts, clones=_strings(table.get("clones", []), f"{where}: clones"), timezone=zone)

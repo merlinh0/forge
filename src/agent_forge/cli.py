@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import argparse
 import importlib.resources
+import json
 import os
+import re
 import shlex
 import shutil
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
-from . import __version__, attribution, bench, harness, omp_settings, plugins, profile, repo, sync
+from . import __version__, attribution, bench, harness, omp_settings, outcomes, plugins, profile, repo, sync
 from .harness import Homes
 from .profile import Harness, ProfileError
 
@@ -28,6 +31,8 @@ class Context:
     has_cli: Callable[[Harness], bool]
     out: Callable[[str], None]
     forge_command: str  # how installed hooks call this forge back: an absolute path, shell-quoted
+    spawn: outcomes.Spawn = outcomes.spawn  # how `forge outcomes` runs gh and git
+    sleep: Callable[[float], None] = time.sleep  # between retries of a transient GitHub error
 
     @property
     def homes(self) -> Homes:
@@ -54,7 +59,15 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
     ctx = ctx or Context(dict(os.environ), Path.home(), plugins.run_command, plugins.available, print, _forge_command())
     try:
         return args.handler(args, ctx)
-    except (ProfileError, sync.SyncError, plugins.PluginError, omp_settings.SettingsError, bench.BenchError, OSError) as e:
+    except (
+        ProfileError,
+        sync.SyncError,
+        plugins.PluginError,
+        omp_settings.SettingsError,
+        bench.BenchError,
+        outcomes.OutcomesError,
+        OSError,
+    ) as e:
         print(f"forge: error: {e}", file=sys.stderr)
         return 2
 
@@ -77,6 +90,15 @@ def _suite_name(value: str) -> str:
     if not bench.SUITE_NAME.fullmatch(value):
         raise argparse.ArgumentTypeError(f"use letters, digits, '-' and '_' only, got {value!r}")
     return value
+
+
+def _day(value: str) -> date:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise argparse.ArgumentTypeError(f"expected YYYY-MM-DD, got {value!r}")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a calendar day") from e
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -122,6 +144,16 @@ def _parser() -> argparse.ArgumentParser:
     )
     bench_report.add_argument("files", nargs="*", type=Path, help="results/*.jsonl files to combine")
     bench_report.set_defaults(handler=cmd_bench_report)
+
+    outcomes_cmd = commands.add_parser(
+        "outcomes", help="how often merged PRs needed a fix, and which PR introduced each fixed bug"
+    )
+    outcomes_cmd.add_argument(
+        "--since", type=_day, help="first day, YYYY-MM-DD (default: the Monday 7 weeks before --until's week)"
+    )
+    outcomes_cmd.add_argument("--until", type=_day, help="last day, YYYY-MM-DD, included (default: today)")
+    outcomes_cmd.add_argument("--format", choices=["md", "json"], default="md", help="markdown tables (default) or JSON")
+    outcomes_cmd.set_defaults(handler=cmd_outcomes)
     return parser
 
 
@@ -175,6 +207,25 @@ def cmd_bench_report(args: argparse.Namespace, ctx: Context) -> int:
         raise bench.BenchError(f"no results in {results}; run `forge bench run{flag}` first")
     ctx.out(bench.report(bench.read_results(files), [a.name for a in suite.arms]))
     return 0
+
+
+# --- outcomes -------------------------------------------------------------------------------------
+
+
+def cmd_outcomes(args: argparse.Namespace, ctx: Context) -> int:
+    prof = profile.load(ctx.profile_dir(args.profile))
+    if prof.outcomes is None:
+        raise ProfileError(
+            f"{prof.root / profile.PROFILE_FILE} has no [outcomes] table: list the GitHub logins to read as `accounts = [...]`"
+        )
+    since, until = outcomes.window(args.since, args.until, datetime.now(prof.outcomes.timezone).date())
+    report = outcomes.collect(outcomes.Host(ctx.spawn, ctx.env, ctx.sleep), prof.outcomes, ctx.home, ctx.state_dir, since, until)
+    if args.format == "json":
+        ctx.out(json.dumps(outcomes.as_json(report), indent=2, ensure_ascii=False))
+    else:
+        for line in outcomes.as_markdown(report):
+            ctx.out(line)
+    return 1 if report.failed else 0  # the report is printed either way: exit 1 says some fixes are unattributed
 
 
 # --- init -----------------------------------------------------------------------------------------
