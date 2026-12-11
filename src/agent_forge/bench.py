@@ -255,21 +255,24 @@ def run(
     """Runs each task under each arm. A run's work copy (a whole repository for repo tasks) is deleted once its
     checks are done unless `keep_work`: logs, transcripts and results stay.
 
-    `budget` (USD, all runs together): a run starts only while what was spent plus the suite's per-run cap fits, so
-    the spend stays under it (omp's own cap lets in-flight requests finish past it). The runs not started are left
-    out of the returned list."""
+    `budget` (USD, all runs together): a run starts only while what was spent plus the suite's per-run cap fits. What
+    was spent is each finished run's omp spend plus its check's model calls (`check_cost`). Neither is capped ahead:
+    omp lets in-flight requests finish past its own cap, and the check of the run that fits last is counted only once
+    it has run, so the total can pass `budget` by those. The runs not started are left out of the returned list."""
     results: list[Result] = []
+    spent = 0.0
     results_file.parent.mkdir(parents=True, exist_ok=True)
     # Found with the caller's PATH, so an arm's env (a wrapper on PATH) cannot hide omp itself.
     omp = shutil.which("omp", path=env.get("PATH")) or "omp"
     for i, (task, arm, repeat) in enumerate(runs, 1):
-        if budget is not None and sum(r.cost for r in results) + suite.max_cost > budget:
-            log(f"[{i}/{len(runs)}] stopped: ${sum(r.cost for r in results):.2f} spent, another run could reach ${budget:g}")
+        if budget is not None and spent + suite.max_cost > budget:
+            log(f"[{i}/{len(runs)}] stopped: ${spent:.2f} spent, another run could reach ${budget:g}")
             break
         log(f"[{i}/{len(runs)}] {task.name} · {arm.name} · #{repeat}")
         run_dir = work_root / f"{i:03d}-{task.name}-{arm.name}-{repeat}"
         result = _run_one(suite, omp, task, arm, repeat, run_dir, env, process)
         results.append(result)
+        spent += result.cost + check_cost(run_dir)
         with results_file.open("a", encoding="utf-8") as f:  # one line per run: a crash keeps what finished
             f.write(json.dumps(asdict(result)) + "\n")
         if not keep_work:  # 30 runs of a large repository filled a disk with copies nobody reads again
@@ -411,6 +414,17 @@ def _float(value: object) -> float:
 def session_cost(sessions: Path) -> float:
     """USD the transcripts under `sessions` record, subagents and side calls included: one model call, or one whole run."""
     return _usage(sessions)["cost"]
+
+
+def check_cost(run_dir: Path) -> float:
+    """USD a run's check spent on model calls, which `Result.cost` (omp's own spend) leaves out. The review suite's judge
+    keeps each call under `<run dir>/judge`; a check that calls no model has no such directory and spent nothing."""
+    return session_cost(run_dir / "judge")
+
+
+def checks_cost(work_root: Path) -> float:
+    """`check_cost` of every run under `work_root`, the directory `run` was given."""
+    return sum(check_cost(d) for d in work_root.iterdir() if d.is_dir()) if work_root.is_dir() else 0.0
 
 
 def _usages(sessions: Path) -> Iterator[dict[str, object]]:

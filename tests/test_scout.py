@@ -83,6 +83,7 @@ class World:
         self.cost: dict[str, float] = {}  # model -> USD per run
         self.clean: dict[str, tuple[int, int]] = {}
         self.omp_exit: dict[str, int] = {}
+        self.judge: dict[str, float] = {}  # model -> USD the check's judge spends per run
         self.omp_models: list[str] = []  # the --model of each omp run
         self.report_calls: list[list[str]] = []
         self.heldout_calls: list[tuple[list[str], Path]] = []
@@ -125,6 +126,16 @@ class World:
         if Path(argv[0]).name == "heldout-cmd":
             self.heldout_calls.append((list(argv), cwd))
             return self.heldout_result
+        if list(argv[:2]) == [
+            "sh",
+            "-c",
+        ]:  # a check, right after the run of the last model: the review suite's judge calls a model
+            judge = cwd.parent / "judge"
+            judge.mkdir(exist_ok=True)
+            usage = {"input": 1, "output": 1, "cost": {"total": self.judge.get(self.omp_models[-1], 0.0)}}
+            (judge / "call.jsonl").write_text(
+                json.dumps({"type": "model_usage", "id": "j", "usage": usage}) + "\n", encoding="utf-8"
+            )
         if Path(argv[0]).name != "omp":
             return bench.run_process(argv, cwd, env, timeout)  # git and the checks run for real
         model = argv[argv.index("--model") + 1]
@@ -273,6 +284,24 @@ def test_the_budget_stops_runs_and_leaves_the_candidate_unseen(world: World, max
     assert world.seen() == {"anthropic/base"}
     assert f"cut off by the budget after {ran_of_candidate}/2 runs" in str(world.items("report")[0]["body"])
     assert world.items("model-role") == []
+
+
+def test_the_budget_counts_the_judges_calls_as_well_as_the_runs(world: World) -> None:
+    seed(world, "anthropic/base")
+    world.solves = {"anthropic/base:medium": 1, "anthropic/new:medium": 1}
+    world.judge = {"anthropic/base:medium": 0.6, "anthropic/new:medium": 0.6}  # a run costs $0.10 and its judge $0.60
+    world.profile.joinpath("forge.toml").write_text("version = 1\n" + SCOUT_TOML.replace("max_cost = 10.0", "max_cost = 3.0"))
+
+    assert world.go() == 0
+
+    # The baseline spent 2 x $0.70. That leaves $1.60: the candidate's first run fits ($1 cap), its second ($0.70 + $1) does not.
+    # Counting only omp's own $0.10 a run, all four would have started.
+    assert world.omp_models == ["anthropic/base:medium"] * 2 + ["anthropic/new:medium"]
+    body = str(world.items("report")[0]["body"])
+    assert "Baseline anthropic/base:medium: ran 2/2 runs, $1.40." in body
+    assert "cut off by the budget after 1/2 runs" in body and "it stays unseen" in body and ", $0.70" in body
+    assert "Spent $2.10 of $3." in body
+    assert world.seen() == {"anthropic/base"}
 
 
 def test_runs_omp_could_not_start_are_reported_not_judged(world: World) -> None:

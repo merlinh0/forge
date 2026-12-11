@@ -61,6 +61,24 @@ class FakeOmp:
         return 0, "done"
 
 
+class JudgingOmp(FakeOmp):
+    """FakeOmp whose check also calls a model, as the review suite's judge does: its calls are kept in <run dir>/judge."""
+
+    def __init__(self, judge_cost: float) -> None:
+        super().__init__()
+        self.judge_cost = judge_cost
+
+    def __call__(self, argv: Sequence[str], cwd: Path, env: Mapping[str, str], timeout: float) -> tuple[int, str]:
+        if list(argv[:2]) == ["sh", "-c"]:  # a check; it runs in <run dir>/work
+            judge = cwd.parent / "judge"
+            judge.mkdir(exist_ok=True)
+            usage = {"input": 1, "output": 1, "cost": {"total": self.judge_cost}}
+            (judge / "call.jsonl").write_text(
+                json.dumps({"type": "model_usage", "id": "j", "usage": usage}) + "\n", encoding="utf-8"
+            )
+        return super().__call__(argv, cwd, env, timeout)
+
+
 def test_runs_every_arm_from_a_fresh_copy_and_records_the_outcome(tmp_path: Path) -> None:
     suite = bench.load(suite_profile(tmp_path))
     runs = bench.plan(suite, None, None, repeats=2)
@@ -318,6 +336,20 @@ def test_a_budget_starts_a_run_only_while_the_suite_cap_still_fits(tmp_path: Pat
     # The first run fits ($0 + the $1 cap); the second does not ($0.041 + $1 > $1.03).
     assert len(results) == 1 and results[0].cost == pytest.approx(0.041)
     assert "stopped" in lines[-1]
+
+
+def test_a_budget_counts_what_the_checks_spent_on_model_calls_too(tmp_path: Path) -> None:
+    suite = bench.load(suite_profile(tmp_path))  # at most $1 per run; FakeOmp spends $0.041 of it, the judge $0.50 more
+    runs = bench.plan(suite, None, None, repeats=2)
+    lines: list[str] = []
+
+    results = bench.run(suite, runs, tmp_path / "work", tmp_path / "r.jsonl", {"PATH": "/usr/bin:/bin"}, JudgingOmp(0.5),
+                        log=lines.append, budget=2.0)  # fmt: skip
+
+    # Two runs have spent $1.08 and a third could reach $2.08. Counting only omp's own $0.082 it would have started.
+    assert len(results) == 2 and "$1.08 spent" in lines[-1]
+    assert bench.checks_cost(tmp_path / "work") == pytest.approx(1.0)
+    assert bench.checks_cost(tmp_path / "never-run") == 0.0  # no work directory: the checks spent nothing
 
 
 def test_cli_model_overrides_the_suites_model_and_is_validated(home: Path, ctx: tuple[Context, list[str]]) -> None:

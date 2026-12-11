@@ -305,7 +305,8 @@ def _run(ctx: Context, cfg: Scout, dry_run: bool) -> int:
     catalog = read_catalog(ctx.run)
     seen = read_seen(ctx.state_dir)
     lines = [
-        f"Role `{cfg.role}`: {role_value}. Suite {cfg.suite}, arm {cfg.arm}, budget ${cfg.max_cost:g} (spend stays under it)."
+        f"Role `{cfg.role}`: {role_value}. Suite {cfg.suite}, arm {cfg.arm}, budget ${cfg.max_cost:g} for omp's runs and "
+        "the judge's calls (a run starts only while the spend so far plus its cap fits)."
     ]
 
     if seen is None:
@@ -332,7 +333,8 @@ def _run(ctx: Context, cfg: Scout, dry_run: bool) -> int:
             arg = candidate_arg(m, role_level)
             lines.append(
                 f"Would run {len(runs)} run(s) of arm {cfg.arm} on {arg}, "
-                f"up to ${len(runs) * suite.max_cost:g} (the per-run cap, not a forecast)"
+                f"up to ${len(runs) * suite.max_cost:g} of omp spend "
+                "(the per-run cap, not a forecast; the judge's calls come on top)"
             )
         lines += [f"Deferred (over max_models={cfg.max_models}): {m.selector}" for m in deferred]
         lines.append("(dry run: nothing run, nothing written)")
@@ -348,8 +350,8 @@ def _run(ctx: Context, cfg: Scout, dry_run: bool) -> int:
         if baseline_file:
             lines.append(f"Baseline {role_value}: results of {baseline_file.name}, not rerun.")
         else:
-            file, results = _bench(ctx, suite, cfg, role_value, cfg.max_cost)
-            spent += sum(r.cost for r in results)
+            file, results, cost = _bench(ctx, suite, cfg, role_value, cfg.max_cost)
+            spent += cost
             lines.append(f"Baseline {role_value}: ran {len(results)}/{len(runs)} runs, ${spent:.2f}.")
             baseline_file = file if complete(results, suite, cfg.arm, role_value) else None
         baseline = _metrics(ctx, cfg, baseline_file) if baseline_file else None
@@ -370,18 +372,17 @@ def _run(ctx: Context, cfg: Scout, dry_run: bool) -> int:
     return _finish(ctx, cfg, lines, outcomes, started, dry_run, failed)
 
 
-def _bench(ctx: Context, suite: bench.Suite, cfg: Scout, model: str, budget: float) -> tuple[Path, list[bench.Result]]:
-    """`forge bench run --suite S --arm A --model M`, in this process, inside the budget left."""
+def _bench(ctx: Context, suite: bench.Suite, cfg: Scout, model: str, budget: float) -> tuple[Path, list[bench.Result], float]:
+    """`forge bench run --suite S --arm A --model M`, in this process, inside the budget left. The last value is what it
+    spent in USD: omp's runs and the judge's calls."""
     suite = replace(suite, model=model)
     runs = bench.plan(suite, None, {cfg.arm}, None)
     now = ctx.now()
     while bench.results_path(suite, now).exists() or bench.work_dir(suite, ctx.state_dir, now).exists():
         now += timedelta(seconds=1)  # one results file and one work directory per model: the report matches them by stamp
-    results_file = bench.results_path(suite, now)
-    results = bench.run(
-        suite, runs, bench.work_dir(suite, ctx.state_dir, now), results_file, ctx.env, ctx.process, ctx.out, budget=budget
-    )
-    return results_file, results
+    results_file, work = bench.results_path(suite, now), bench.work_dir(suite, ctx.state_dir, now)
+    results = bench.run(suite, runs, work, results_file, ctx.env, ctx.process, ctx.out, budget=budget)
+    return results_file, results, sum(r.cost for r in results) + bench.checks_cost(work)
 
 
 def _metrics(ctx: Context, cfg: Scout, file: Path) -> Metrics:
@@ -393,8 +394,8 @@ def _candidate(
     baseline: Metrics, budget: float, seen: set[str],
 ) -> Outcome:  # fmt: skip
     arg = candidate_arg(model, level)
-    file, results = _bench(ctx, suite, cfg, arg, budget)
-    outcome = Outcome(arg, "not run", "", cost=sum(r.cost for r in results))
+    file, results, cost = _bench(ctx, suite, cfg, arg, budget)
+    outcome = Outcome(arg, "not run", "", cost=cost)
     planned = len(bench.plan(suite, None, {cfg.arm}, None))
     if len(results) < planned:
         outcome.note = f"cut off by the budget after {len(results)}/{planned} runs; it stays unseen and runs again next time"

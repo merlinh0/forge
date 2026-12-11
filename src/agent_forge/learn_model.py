@@ -541,7 +541,7 @@ class Replayer:
         except bench.BenchError as e:
             raise ReplayError(str(e)) from e
         result, run_dir = results[0], work / f"001-{task.name}-{self.arm.name}-1"
-        cost = result.cost + bench.session_cost(run_dir / "judge")
+        cost = result.cost + bench.check_cost(run_dir)
         if not bench.ran(result):
             raise ReplayError(f"omp exited with {result.omp_exit}; see {run_dir / 'omp.log'}", cost)
         if result.omp_exit != 0:
