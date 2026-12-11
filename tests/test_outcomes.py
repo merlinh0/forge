@@ -20,10 +20,11 @@ from conftest import FORGE, FakeHarnesses, write_profile
 
 from agent_forge import outcomes
 from agent_forge.cli import Context, main
-from agent_forge.outcomes import Attribution, Done, OutcomesError, Pull
+from agent_forge.outcomes import Attribution, Done, Intro, OutcomesError, Pull
 
 ACCOUNTS = ("me", "sasha")  # the profile's accounts; each has a gh login whose token reads `token-<account>`
 Json = dict[str, object]
+Files = Mapping[str, str | bytes | None]  # a commit's files by path: text, bytes, or None to delete
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,8 @@ class FakePull:
     title: str
     merged_at: str  # UTC, as GitHub prints it
     sha: str
+    additions: int
+    deletions: int
 
     def node(self) -> Json:
         repository, commit = {"nameWithOwner": self.repo}, {"oid": self.sha}
@@ -41,6 +44,8 @@ class FakePull:
             "number": self.number,
             "title": self.title,
             "mergedAt": self.merged_at,
+            "additions": self.additions,
+            "deletions": self.deletions,
             "repository": repository,
             "mergeCommit": commit,
         }
@@ -77,6 +82,7 @@ class World:
         self.git_calls: list[list[str]] = []
         self.clone_tokens: list[str] = []
         self.sleeps: list[float] = []
+        self.drop: set[str] = set()  # fields to leave out of every search result
 
     # --- real git ---------------------------------------------------------------------------------
 
@@ -94,25 +100,28 @@ class World:
         self.git(self.root, "clone", "--quiet", f"https://github.com/{name}.git", str(clone))
         return clone
 
-    def write(self, clone: Path, files: Mapping[str, str | None]) -> None:
+    def write(self, clone: Path, files: Files) -> None:
         """Writes the files (None deletes) and stages everything."""
-        for name, text in files.items():
+        for name, content in files.items():
             path = clone / name
-            if text is None:
+            if content is None:
                 path.unlink()
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                path.write_bytes(content)
             else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
+                path.write_text(content, encoding="utf-8")
         self.git(clone, "add", "--all")
 
-    def commit(self, clone: Path, message: str, files: Mapping[str, str | None]) -> str:
+    def commit(self, clone: Path, message: str, files: Files) -> str:
         """Writes the files (None deletes), commits and pushes to the fake GitHub; the commit's sha."""
         self.write(clone, files)
         self.git(clone, "commit", "--quiet", "--message", message)
         self.git(clone, "push", "--quiet", "origin", "HEAD:main")
         return self.git(clone, "rev-parse", "HEAD")
 
-    def merge(self, clone: Path, message: str, *steps: Mapping[str, str | None]) -> str:
+    def merge(self, clone: Path, message: str, *steps: Files) -> str:
         """A PR merged with a merge commit: one commit per step on a branch, `merge --no-ff` into main, pushed.
 
         Returns the merge commit's sha, the one GitHub names as the PR's `mergeCommit`.
@@ -129,8 +138,34 @@ class World:
 
     # --- the fake GitHub ----------------------------------------------------------------------------
 
-    def pull(self, author: str, repo: str, number: int, title: str, merged_at: str, sha: str | None = None) -> None:
-        self.pulls.append(FakePull(author, repo, number, title, merged_at, sha or f"{number:040x}"))
+    def pull(
+        self,
+        author: str,
+        repo: str,
+        number: int,
+        title: str,
+        merged_at: str,
+        sha: str | None = None,
+        stat: tuple[int, int] | None = None,
+    ) -> None:
+        """A merged PR the search returns.
+
+        Its line counts are what GitHub counts for a PR that is exactly the commit `sha`: the commit's diff against its first
+        parent. `stat` overrides them, for a PR that GitHub counts differently from the commit it names: a rebase merge, which
+        names the last of the PR's commits, or a merge commit whose branch already had part of the PR.
+        """
+        sha = sha or f"{number:040x}"
+        added, deleted = stat or self.counts(repo, sha)
+        self.pulls.append(FakePull(author, repo, number, title, merged_at, sha, added, deleted))
+
+    def counts(self, repo: str, sha: str) -> tuple[int, int]:
+        """Lines a commit of the fake GitHub adds and deletes against its first parent; (0, 0) for a commit no repository has."""
+        argv = ["git", "-C", str(self.hub / f"{repo}.git"), "diff", "--numstat", "--find-renames", f"{sha}^1", sha]
+        done = subprocess.run(argv, env=self.env, capture_output=True, text=True, check=False)
+        if done.returncode != 0:
+            return 0, 0
+        rows = [line.split("\t")[:2] for line in done.stdout.splitlines()]
+        return sum(int(a) for a, _ in rows if a != "-"), sum(int(d) for _, d in rows if d != "-")
 
     def answer(self, repo: str, sha: str, pr: tuple[int, str, str, str] | None = None) -> None:
         """What `commits/<sha>/pulls` lists: one merged PR (number, title, merged_at, author), or none for a direct push."""
@@ -183,7 +218,7 @@ class World:
             self.queries.append((author, first, last))
         hits = [p for p in self.pulls if p.author == author and first <= p.merged_at[:10] <= last]  # UTC days, both included
         start = int(cursor or 0)
-        nodes = [p.node() for p in hits[start : start + self.page]]
+        nodes = [{k: v for k, v in p.node().items() if k not in self.drop} for p in hits[start : start + self.page]]
         end = start + len(nodes)
         page = {"hasNextPage": end < len(hits), "endCursor": str(end)}
         count = len(hits) if self.issue_count is None else self.issue_count
@@ -297,6 +332,11 @@ def outline(fix: Json) -> tuple[object, object, object, object]:
 
 def local(world: World) -> list[str]:
     return [str(world.root / "dev/*/*")]
+
+
+def bare_pull(repo: str, number: int, title: str, merged_at: datetime, merge_commit: str) -> Pull:
+    """A PR for code under test that never reads its line counts."""
+    return Pull(repo, number, title, merged_at, merge_commit, additions=0, deletions=0, account="me")
 
 
 def test_weeks_repos_and_every_attribution_status(world: World, home: Path) -> None:
@@ -543,7 +583,7 @@ def test_an_interrupted_clone_is_discarded_not_mistaken_for_a_clone(world: World
 def test_a_git_failure_that_is_no_known_gap_stops_the_run(world: World) -> None:
     repo = world.repo("acme/broken")
     world.commit(repo, "feat: a", {"a.ts": "a\n"})
-    pull = Pull("acme/broken", 1, "fix: x", datetime(2026, 1, 14, tzinfo=UTC), "9" * 40, "me")
+    pull = bare_pull("acme/broken", 1, "fix: x", datetime(2026, 1, 14, tzinfo=UTC), "9" * 40)
 
     with pytest.raises(OutcomesError, match=r"git diff of 9999999999 in .* failed: fatal: "):
         outcomes.blame_fix(world.host(), repo, pull)
@@ -553,7 +593,7 @@ def test_a_fix_that_only_fills_an_empty_file_has_nothing_to_blame(world: World) 
     repo = world.repo("acme/empty")
     world.commit(repo, "feat: empty", {"src/empty.ts": ""})
     fix = world.commit(repo, "fix: fill", {"src/empty.ts": "x\n"})
-    pull = Pull("acme/empty", 1, "fix: fill", datetime(2026, 1, 14, tzinfo=UTC), fix, "me")
+    pull = bare_pull("acme/empty", 1, "fix: fill", datetime(2026, 1, 14, tzinfo=UTC), fix)
 
     result = outcomes.blame_fix(world.host(), repo, pull)
 
@@ -569,7 +609,7 @@ def test_a_pure_insertion_weighs_half_a_line_on_each_neighbour(world: World) -> 
         "fix: both",
         {"src/a.ts": numbered("a").replace("a2\n", "a2\ninserted\n"), "src/b.ts": numbered("b", {3: "b3-fixed", 4: "b4-fixed"})},
     )
-    pull = Pull("acme/weights", 1, "fix: both", datetime(2026, 1, 14, tzinfo=UTC), fix, "me")
+    pull = bare_pull("acme/weights", 1, "fix: both", datetime(2026, 1, 14, tzinfo=UTC), fix)
 
     result = outcomes.blame_fix(world.host(), repo, pull)
 
@@ -597,7 +637,7 @@ def merge_history(world: World) -> dict[str, str]:
 def test_a_merged_pr_owns_its_lines_as_one_not_commit_by_commit(world: World) -> None:
     commits = merge_history(world)
     repo = world.root / "dev/acme/merged"
-    pull = Pull("acme/merged", 3, "fix: x", datetime(2026, 1, 15, tzinfo=UTC), commits["fix"], "me")
+    pull = bare_pull("acme/merged", 3, "fix: x", datetime(2026, 1, 15, tzinfo=UTC), commits["fix"])
 
     result = outcomes.blame_fix(world.host(), repo, pull)
 
@@ -605,17 +645,116 @@ def test_a_merged_pr_owns_its_lines_as_one_not_commit_by_commit(world: World) ->
     assert result == outcomes.Blamed(commits["one"], 0.6, 1)
 
 
-def test_the_pr_of_a_merge_commit_is_known_from_the_search_without_asking_github(world: World, home: Path) -> None:
+@pytest.mark.parametrize("github_counts", [None, (99, 98)], ids=["counts agree", "the branch had part of the PR"])
+def test_the_pr_of_a_merge_commit_is_known_from_the_search_without_asking_github(
+    world: World, home: Path, github_counts: tuple[int, int] | None
+) -> None:
     commits = merge_history(world)
     world.pull("me", "acme/merged", 1, "feat: one", "2026-01-13T09:00:00Z", commits["one"])
     world.pull("me", "acme/merged", 2, "feat: two", "2026-01-14T09:00:00Z", commits["two"])
-    world.pull("me", "acme/merged", 3, "fix: x", "2026-01-15T09:00:00Z", commits["fix"])
+    world.pull("me", "acme/merged", 3, "fix: x", "2026-01-15T09:00:00Z", commits["fix"], stat=github_counts)
 
     code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
 
+    # A merge commit holds its PR whole: line counts that differ from GitHub's do not make it a partial read.
     assert code == 0
     assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("ok", 1, 0.6, 1)]
     assert world.rest_calls == []  # the suspect is the merge commit of PR 1: a PR of the window, so nothing to look up
+
+
+def rebase_history(world: World, last: Files) -> dict[str, str]:
+    """acme/rebased: PR 1 is one commit writing src/r.ts. PR 2 is rebase-merged: its three commits land on main one by one.
+
+    The first two change lines 2-3 and 6 of PR 1's file, the third is `last`. GitHub names the third as PR 2's `mergeCommit`.
+    """
+    repo = world.repo("acme/rebased")
+    commits = {"base": world.commit(repo, "chore: init", {"README.md": "docs\n"})}
+    commits["feature"] = world.commit(repo, "feat: r", {"src/r.ts": numbered("r")})
+    world.commit(repo, "fix: r (1/3)", {"src/r.ts": numbered("r", {2: "r2-fixed", 3: "r3-fixed"})})
+    world.commit(repo, "fix: r (2/3)", {"src/r.ts": numbered("r", {2: "r2-fixed", 3: "r3-fixed", 6: "r6-fixed"})})
+    commits["fix"] = world.commit(repo, "fix: r (3/3)", last)
+    return commits
+
+
+@pytest.mark.parametrize(
+    ("last", "last_counts", "pr_counts"),
+    [
+        pytest.param(
+            {"src/r.ts": numbered("r", {2: "r2-fixed", 3: "r3-fixed", 6: "r6-fixed", 10: "r10-fixed"})},
+            (1, 1),
+            (4, 4),
+            id="the last commit changes a line of PR 1: blame would say ok",
+        ),
+        pytest.param(
+            {"src/new.ts": "n1\nn2\nn3\nn4\n"}, (4, 0), (7, 3), id="the last commit adds a file: blame would say no-old-lines"
+        ),
+        pytest.param(
+            {"src/r.ts": numbered("r", {2: "r2-fixed", 3: "r3-fixed", 6: "r6-fixed", 10: "r10-fixed"})},
+            (1, 1),
+            (1, 4),
+            id="only the deletions differ",
+        ),
+    ],
+)
+def test_a_rebase_merged_fix_is_not_attributed_from_its_last_commit(
+    world: World, home: Path, last: Files, last_counts: tuple[int, int], pr_counts: tuple[int, int]
+) -> None:
+    commits = rebase_history(world, last)
+    world.pull("me", "acme/rebased", 1, "feat: r", "2026-01-13T09:00:00Z", commits["feature"])
+    world.pull("me", "acme/rebased", 2, "fix: r", "2026-01-15T09:00:00Z", commits["fix"], stat=pr_counts)
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 1
+    (fix,) = cast(list[Json], data["fixes"])
+    start = f"the merge commit {commits['fix'][:10]} changes +{last_counts[0]} -{last_counts[1]} lines, "
+    assert str(fix["detail"]).startswith(
+        start + f"GitHub counts +{pr_counts[0]} -{pr_counts[1]} for the PR: the commit is only part"
+    )
+    assert (fix["status"], fix["commit"], fix["share"], fix["introduced_by"]) == ("diff-mismatch", None, None, None)
+    assert attribution(cast(Json, data["totals"])) == {"diff-mismatch": 1}
+    assert data["unavailable"] == [{"repo": "acme/rebased", "fixes": 1, "reason": f"diff-mismatch: {fix['detail']}"}]
+    assert world.rest_calls == []  # nothing was blamed, so nothing was looked up
+
+
+def test_a_pr_never_introduces_the_bug_it_fixes() -> None:
+    merged = datetime(2026, 1, 15, tzinfo=UTC)
+    fix = bare_pull("acme/app", 7, "fix: x", merged, "f" * 40)
+    blamed = outcomes.Blamed("a" * 40, 0.8, 3)
+    mine = frozenset({"me", "sasha"})
+    own, earlier = Intro(7, "fix: x", merged, "me"), Intro(3, "feat: y", merged - timedelta(days=2), "sasha")
+
+    result = outcomes.settle(fix, blamed, (own,), mine)
+
+    assert (result.status, result.intro, result.commit, result.share, result.ranges) == ("diff-mismatch", None, "a" * 40, 0.8, 3)
+    assert "written by its own PR (#7)" in str(result.detail)
+    # Stacked PRs share a commit: the earlier one introduced it, the fix is not its own suspect.
+    assert outcomes.settle(fix, blamed, (own, earlier), mine) == Attribution(
+        "ok", commit="a" * 40, share=0.8, ranges=3, intro=earlier
+    )
+
+
+def test_diff_stat_follows_renames_and_counts_no_line_of_a_binary_file(world: World) -> None:
+    repo = world.repo("acme/stat")
+    world.commit(repo, "base", {"a.txt": "a1\na2\na3\n", "old/name.ts": numbered("n")})
+    changes: Files = {
+        "a.txt": "a1\na2-new\na3\na4\n",  # +2 -1
+        "old/name.ts": None,
+        "new/name.ts": numbered("n", {4: "n4-new"}),  # moved with one line changed: +1 -1, not +10 -10
+        "blob.bin": bytes([0, 1, 2, 0, 255]),  # no line at all
+    }
+    commit = world.commit(repo, "change", changes)
+
+    assert outcomes.diff_stat(world.host(), repo, commit) == (3, 2)
+
+
+def test_a_search_result_without_line_counts_is_refused(world: World, home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    world.pull("me", "acme/app", 1, "fix: a", "2026-01-13T09:00:00Z")
+    world.drop = {"additions"}
+
+    assert forge(world, home, "--since", "2026-01-12", "--until", "2026-01-18")[0] == 2
+
+    assert "acme/app#1: `additions` should be a int" in capsys.readouterr().err
 
 
 def test_old_ranges_survive_awkward_files(world: World) -> None:
@@ -768,7 +907,7 @@ def test_an_empty_week_is_a_zero_without_a_share(world: World, home: Path) -> No
     ],
 )
 def test_weeks_are_iso_weeks_of_paris(merged_at: str, monday: date, label: str) -> None:
-    pull = Pull("o/r", 1, "feat: x", datetime.fromisoformat(merged_at), "0" * 40, "me")
+    pull = bare_pull("o/r", 1, "feat: x", datetime.fromisoformat(merged_at), "0" * 40)
     week = outcomes.monday(pull, ZoneInfo("Europe/Paris"))
     assert (week, outcomes.week_label(week)) == (monday, label)
 

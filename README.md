@@ -169,6 +169,7 @@ A fix is attributed with the method of the review eval: `git blame --first-paren
 | `intro-direct-push` | The suspect commit came from no merged PR. |
 | `no-old-lines` | The fix only adds lines, or only touches tests, docs, lock and data files. |
 | `no-clone`, `commit-missing`, `blame-empty`, `lookup-failed` | Not attributed: no clone could be had, the clone lacks the fix's commit even after a fetch, git could not blame the lines, GitHub could not say which PR merged the suspect commit. |
+| `diff-mismatch` | Not attributed: the fix's merge commit is only part of its PR. A rebase merge leaves a PR's commits on the branch one by one and GitHub names the last, so reading that commit alone would read a fraction of the fix. forge compares the lines the commit changes with the PR's `additions` and `deletions` (renames followed, binary files uncounted); the reason carries both pairs. A merge commit holds its PR whole and is not compared. |
 
 A fix that could not be attributed is a gap, never a zero: the report lists its repository with the reason and the exit code is 1; the report is still printed. Any other failure stops the run with GitHub's status and body, after a transient error (a 5xx, a timeout, a rate limit) was retried three times.
 
