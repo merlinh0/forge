@@ -114,6 +114,7 @@ forge only changes what it owns.
 | `forge bench init \| run \| report` | Measures what a tool changes before you adopt it (below). |
 | `forge outcomes [--since DAY] [--until DAY] [--format md\|json]` | Reports how often merged PRs needed a fix, and which PR introduced each fixed bug (below). |
 | `forge learn [--dry-run] [--since DAY] [--limit N]` | Turns each new merged fix into an eval case, and what reviews keep missing into checklist proposals; nightly, through the inbox (below). |
+| `forge schedule install \| remove \| status` | Runs `forge learn` and `forge scout` as launchd jobs at the times of `[schedule]` (below). |
 | `forge inbox list \| apply ID` | The items forge proposes or reports (`forge learn`, `forge scout`), and the effect of the answer to one (below). |
 
 ## Bench
@@ -251,6 +252,23 @@ forge keeps no default for any number here: each is a decision, and `[outcomes]`
 `judge` and `setup` are shell commands. `setup` runs in the work copy before the review, with `{clone}` (the clone `forge outcomes` blames in), `{sha}` (the introducing PR's merge commit) and `{repo}`; its output sits beside the work copy, as the review suite's `setup` does. `judge` is the check: `{case}` is the path of a JSON file with the case as the cases file will hold it (it is not there before approval), and `{case_id}` its id. It exits 0 when the review caught the bug and 1 when it missed it, and prints its verdict as a last JSON line with a boolean `caught`; any other exit, or no verdict, is a failed replay. The replay reviews the introducing PR as its merge commit holds it: for a PR merged by rebase GitHub names only the last commit, so only that commit is reviewed. The replay's logs, transcripts and review stay in `<state>/learn/replays/<case>/`, the model calls' in `<state>/learn/calls/<run>/`; forge does not prune them.
 
 Exit status: 0 when the run did its work (waiting for budget is not a failure), 1 when a source was unavailable or a step failed, 2 for a usage or configuration error. `--limit N` works on at most N fixes; the rest wait. forge learn handles merged fixes only, not reverts.
+
+## Schedule
+
+`forge schedule` runs `forge learn` (every day) and `forge scout` (every week) as macOS launchd user agents, one plist per job in `~/Library/LaunchAgents`, named `<label>.<job>.plist`.
+
+```toml
+[schedule]
+label = "com.example.forge"   # launchd label prefix: the jobs are com.example.forge.learn and com.example.forge.scout
+timezone = "Europe/Paris"     # whose wall clock the times are
+learn = "02:30"               # every day
+scout = "mon 03:30"           # every Monday; either job may be left out
+```
+
+- `forge schedule install` writes the plists and loads them (`launchctl bootstrap gui/<uid>`); run again, it changes nothing, reloads a job whose plist changed, loads one that launchd lost, and removes the jobs `[schedule]` no longer lists. `forge schedule remove` unloads the jobs and deletes the plists forge wrote. `forge schedule status` shows, per job, its plist (up to date, missing, or changed), whether launchd has it, its run count and last exit code, and its log; it exits 1 when something is off.
+- forge owns the plists as `forge sync` owns files: through the same plan and apply code, with a manifest of its own (`<state>/schedule/manifest.json`, so `forge sync` never takes a plist for a file to delete). A plist that is there but was not written by forge, or was edited since, is left alone and reported; `--force` replaces or deletes it after copying it to `<state>/schedule/backups/`.
+- launchd runs a calendar job on the Mac's clock: `install` refuses when the Mac is set to another zone than `timezone`. A job that was due while the Mac slept or was off runs once, when it wakes: launchd folds the missed starts into one run, so a Mac off for three nights runs `forge learn` once, not three times, and the windows (bookmark and overlap) cover the gap.
+- A job gets almost no environment from launchd: the plist carries the `PATH` and `HOME` of the shell that ran `install` (so `gh`, `git`, `omp` and `python3` must be on it), and `--profile` is the profile directory `install` read. Output goes to `<state>/schedule/<job>.log`.
 
 ## Inbox
 

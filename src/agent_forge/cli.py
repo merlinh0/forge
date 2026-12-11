@@ -1,4 +1,4 @@
-"""Command line: `forge init | sync | doctor | outcomes | learn | inbox`, and the rest (`forge --help`)."""
+"""Command line: `forge init | sync | doctor | outcomes | learn | inbox | schedule`, and the rest (`forge --help`)."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from . import (
     plugins,
     profile,
     repo,
+    schedule,
     sync,
 )
 from .harness import Homes
@@ -50,6 +51,7 @@ class Context:
     sleep: Callable[[float], None] = time.sleep  # between retries of a transient GitHub error
     cwd: Path = field(default_factory=Path.cwd)  # the repository `forge checklist match --base` reads
     process: bench.Process = bench.run_process  # how `forge learn` runs omp, git and shell commands for the bench
+    machine: schedule.Machine = field(default_factory=schedule.Machine)  # what `forge schedule` asks of the Mac
 
     @property
     def homes(self) -> Homes:
@@ -84,6 +86,7 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
         bench.BenchError,
         inbox.InboxError,
         learn_state.LearnError,
+        schedule.ScheduleError,
         outcomes.OutcomesError,
         OSError,
     ) as e:
@@ -217,6 +220,23 @@ def _parser() -> argparse.ArgumentParser:
     learn_cmd.add_argument("--limit", type=_at_least_one, help="work on at most this many fixes in this run")
     learn_cmd.set_defaults(handler=cmd_learn)
 
+    schedule_cmd = commands.add_parser(
+        "schedule", help="run forge learn (daily) and forge scout (weekly) as launchd jobs, at the times of [schedule]"
+    )
+    schedule_sub = schedule_cmd.add_subparsers(dest="schedule_command", required=True)
+    for name, text in (
+        ("install", "write the jobs' plists and load them into launchd (again: nothing changes)"),
+        ("remove", "unload the jobs and delete the plists forge wrote"),
+    ):
+        job_cmd = schedule_sub.add_parser(name, help=text)
+        job_cmd.add_argument(
+            "--force", action="store_true", help="also replace or delete plists forge did not write, after backing them up"
+        )
+        job_cmd.set_defaults(handler=cmd_schedule_install if name == "install" else cmd_schedule_remove)
+    schedule_sub.add_parser(
+        "status", help="each job: its plist, whether launchd has it, its last exit code and its log"
+    ).set_defaults(handler=cmd_schedule_status)
+
     inbox_cmd = commands.add_parser("inbox", help="what forge proposes and reports, and the answers that act on it")
     inbox_sub = inbox_cmd.add_subparsers(dest="inbox_command", required=True)
     inbox_sub.add_parser("list", help="the items in the inbox and where each stands").set_defaults(handler=cmd_inbox_list)
@@ -328,6 +348,36 @@ def cmd_learn(args: argparse.Namespace, ctx: Context) -> int:
     host = outcomes.Host(ctx.spawn, ctx.env, ctx.sleep, log=ctx.out)
     services = learn.production(prof, host, ctx.process, ctx.state_dir, ctx.home, now)
     return learn.run(prof, ctx.state_dir, services, now, learn.Options(args.dry_run, args.since, args.limit))
+
+
+# --- schedule -------------------------------------------------------------------------------------
+
+
+def _scheduler(prof: profile.Profile, ctx: Context) -> schedule.Scheduler:
+    agents = ctx.home / "Library/LaunchAgents"
+    return schedule.Scheduler(
+        ctx.forge_command, prof.root, ctx.state_dir, agents, ctx.home, ctx.env, ctx.spawn, ctx.machine, ctx.out
+    )
+
+
+def _schedule_table(prof: profile.Profile) -> profile.Schedule:
+    if prof.schedule is None:
+        raise ProfileError(f"{prof.root / profile.PROFILE_FILE} has no [schedule] table: set label, timezone, learn and scout")
+    return prof.schedule
+
+
+def cmd_schedule_install(args: argparse.Namespace, ctx: Context) -> int:
+    prof = profile.load(ctx.profile_dir(args.profile))
+    return _scheduler(prof, ctx).install(_schedule_table(prof), args.force)
+
+
+def cmd_schedule_remove(args: argparse.Namespace, ctx: Context) -> int:
+    return _scheduler(profile.load(ctx.profile_dir(args.profile)), ctx).remove(args.force)
+
+
+def cmd_schedule_status(args: argparse.Namespace, ctx: Context) -> int:
+    prof = profile.load(ctx.profile_dir(args.profile))
+    return _scheduler(prof, ctx).status(_schedule_table(prof))
 
 
 # --- inbox ----------------------------------------------------------------------------------------
