@@ -224,12 +224,14 @@ def _segment_regex(segment: str) -> str:
             i += 1
             out.append(re.escape(segment[i]))
         elif c == "[":
-            end = segment.find("]", i + 2)
+            negated = segment[i + 1 : i + 2] in ("!", "^")  # `[!x]` and `[^x]`, as in git's wildmatch
+            start = i + (2 if negated else 1)
+            end = segment.find("]", start + 1)  # a ']' right after the '[' or the '!' is a member, as in a shell
             if end == -1:
                 raise ValueError("unterminated '[' (a literal bracket is written \\[)")
-            body = segment[i + 1 : end]
-            body = "^" + body[1:] if body.startswith("!") else body
-            out.append("[" + body.replace("\\", "\\\\").replace("[", "\\[") + "]")
+            members = segment[start:end].replace("\\", "\\\\").replace("[", "\\[")
+            # `(?!/)`: a class never matches '/', not even as a negation or as a range that spans it
+            out.append(f"(?!/)[{'^' if negated else ''}{members}]")
             i = end
         else:
             out.append(re.escape(c))

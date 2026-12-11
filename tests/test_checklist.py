@@ -236,6 +236,19 @@ def test_a_missing_checklist_is_an_error_not_an_empty_one(tmp_path: Path) -> Non
         ("app/[id]/route.ts", "app/[id]/route.ts", False),
         ("app/\\[id\\]/route.ts", "app/[id]/route.ts", True),  # a backslash makes the next character literal
         ("app/\\[id\\]/route.ts", "app/i/route.ts", False),
+        ("src[!x]lib/**", "srcylib/a.ts", True),
+        ("src[!x]lib/**", "srcxlib/a.ts", False),
+        ("src[!x]lib/**", "src/lib/a.ts", False),  # a negated class does not match '/' either
+        ("src[^x]lib/**", "srcylib/a.ts", True),  # `[^x]` negates too, as in git
+        ("src[^x]lib/**", "src/lib/a.ts", False),
+        ("x/a[.-9]b", "x/a1b", True),
+        ("x/a[.-9]b", "x/a/b", False),  # the range from '.' to '9' spans '/', which no class matches
+        ("a[]x]b/c", "a]b/c", True),  # a ']' first in the class is a member
+        ("a[!]x]b/c", "ayb/c", True),
+        ("a[!]x]b/c", "a]b/c", False),
+        ("a[!]x]b/c", "a/b/c", False),
+        ("a[^]x]b/c", "ayb/c", True),
+        ("a[^]x]b/c", "a]b/c", False),
     ],
 )
 def test_path_globs(tmp_path: Path, glob: str, path: str, matches: bool) -> None:

@@ -194,7 +194,7 @@ items:
     guard: no-unbounded-limit              # optional: the lint rule, test or hook
 ```
 
-An item applies when any glob matches a changed file or any regex matches an added line, and the repository is listed when `repos` is. In a glob, `*` and `?` stay inside one path segment, a whole `**` segment spans directories, and `{a,b}` and `[abc]` work (`[id]` is a character class, so a Next.js directory `[id]` is written `\[id\]`, in single quotes). A glob without `/` matches the file name at any depth (`*.sql`); one with `/` matches the whole path from the repository root (`packages/*/src/**`). A regex sees one added line at a time, never removed or unchanged lines.
+An item applies when any glob matches a changed file or any regex matches an added line, and the repository is listed when `repos` is. In a glob, `*` and `?` stay inside one path segment, a whole `**` segment spans directories, and `{a,b}`, `[abc]` and `[!abc]` work (a class never matches `/`; `[id]` is a character class, so a Next.js directory `[id]` is written `\[id\]`, in single quotes). A glob without `/` matches the file name at any depth (`*.sql`); one with `/` matches the whole path from the repository root (`packages/*/src/**`). A regex sees one added line at a time, never removed or unchanged lines.
 
 ```sh
 forge checklist match --base origin/main                 # this repository's changes since it left origin/main
