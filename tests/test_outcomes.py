@@ -552,16 +552,55 @@ def test_a_lookup_github_refuses_is_a_failed_fix_not_a_dropped_one(world: World,
     assert {u["repo"] for u in cast(list[Json], data["unavailable"])} == {"acme/app", "acme/gone"}
 
 
-def test_a_local_clone_that_cannot_be_fetched_is_unavailable(world: World, home: Path) -> None:
+def test_a_fetch_that_fails_leaves_the_fixes_missing_their_commit_with_git_error(world: World, home: Path) -> None:
     world.repo("acme/app")
-    shutil.rmtree(world.hub / "acme/app.git")  # the remote is gone
     world.pull("me", "acme/app", 1, "fix: x", "2026-01-14T09:00:00Z", "9" * 40)
+    shutil.rmtree(world.hub / "acme/app.git")  # the remote is gone
 
     code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
 
     assert code == 1
-    (entry,) = cast(list[Json], data["unavailable"])
-    assert str(entry["reason"]).startswith("no-clone: git fetch of acme/app in ") and "failed: fatal: " in str(entry["reason"])
+    (fix,) = cast(list[Json], data["fixes"])
+    start = f"the parent of 9999999999 is not in {world.root / 'dev/acme/app'}, and git fetch failed: fatal: "
+    assert fix["status"] == "commit-missing" and str(fix["detail"]).startswith(start)
+    assert "\n" not in str(fix["detail"])  # one line, whatever git wrote
+
+
+def test_a_fetch_that_fails_costs_only_the_fixes_whose_commit_is_missing(world: World, home: Path) -> None:
+    app = world.repo("acme/app")
+    world.commit(app, "feat: base", {"src/a.ts": numbered("a")})
+    feature = world.commit(app, "feat: b", {"src/b.ts": numbered("b")})
+    served = world.commit(app, "fix: b", {"src/b.ts": numbered("b", {2: "b2-fixed"})})
+    stale = world.root / "stale/acme/app"
+    world.git(world.root, "clone", "--quiet", "https://github.com/acme/app.git", str(stale))
+    lacking = world.commit(app, "fix: a", {"src/a.ts": numbered("a", {3: "a3-fixed"})})  # pushed after the stale clone
+    world.pull("me", "acme/app", 1, "feat: b", "2026-01-13T09:00:00Z", feature)
+    world.pull("me", "acme/app", 2, "fix: b", "2026-01-14T09:00:00Z", served)
+    world.pull("me", "acme/app", 3, "fix: a", "2026-01-15T09:00:00Z", lacking)
+    shutil.rmtree(world.hub / "acme/app.git")  # the remote is gone: the fetch the stale clone needs fails
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=[str(stale.parents[1] / "*/*")])
+
+    assert code == 1
+    fixes = {f["number"]: f for f in cast(list[Json], data["fixes"])}
+    assert outline(fixes[2]) == ("ok", 1, 1.0, 1)  # the clone has this one: it is blamed
+    detail = str(fixes[3]["detail"])
+    assert fixes[3]["status"] == "commit-missing"
+    assert detail.startswith(f"the parent of {lacking[:10]} is not in {stale}, and git fetch failed: fatal: ")
+    assert attribution(cast(Json, data["totals"])) == {"ok": 1, "commit-missing": 1}  # not no-clone for both
+    assert data["unavailable"] == [{"repo": "acme/app", "fixes": 1, "reason": f"commit-missing: {detail}"}]
+
+
+def test_a_fix_commit_missing_from_a_fresh_clone_says_so(world: World, home: Path) -> None:
+    app = world.repo("acme/app")
+    world.commit(app, "feat: base", {"src/a.ts": numbered("a")})
+    world.pull("me", "acme/app", 1, "fix: ghost", "2026-01-14T09:00:00Z", "9" * 40)
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18")  # no clone listed: forge makes its own
+
+    assert code == 1
+    (fix,) = cast(list[Json], data["fixes"])
+    assert fix["status"] == "commit-missing" and str(fix["detail"]).endswith(", although it was just cloned")
 
 
 def test_an_interrupted_clone_is_discarded_not_mistaken_for_a_clone(world: World, home: Path) -> None:

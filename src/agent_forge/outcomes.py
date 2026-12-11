@@ -75,7 +75,7 @@ Status = Literal[
     "intro-direct-push",  # the suspect commit came from no merged PR
     "no-old-lines",  # the fix only adds lines, or touches only tests, docs, lock and data files
     "no-clone",  # no clone of the repo could be had
-    "commit-missing",  # the clone lacks the fix's commit, even after a fetch
+    "commit-missing",  # the clone lacks the fix's commit, and a fetch did not bring it, or could not run
     "blame-empty",  # git could not blame any line the fix changed
     "lookup-failed",  # GitHub could not say which PR merged the suspect commit
     "diff-mismatch",  # the commit read is not the whole PR: a rebase merge names only the last of the PR's commits
@@ -139,7 +139,7 @@ def _reason(done: Done, secrets: Iterable[str] = ()) -> str:
     def clip(text: str) -> str:
         for secret in secrets:
             text = text.replace(secret, "***")
-        return text.strip()[:MESSAGE]
+        return " ".join(text.split())[:MESSAGE]  # one line: git's errors run over several, and these end up in a list
 
     return " ".join(part for part in (clip(done.err), clip(done.out)) if part) or f"exit code {done.code}"
 
@@ -396,11 +396,18 @@ def has_parent(host: Host, clone: Path, commit: str) -> bool:
     return git(host, clone, "rev-parse", "--verify", "--quiet", f"{commit}^1^{{commit}}").code == 0
 
 
-def prepare(gh: GitHub, repo: str, fixes: Sequence[Pull], local: Path | None, state: Path) -> tuple[Path, set[str]]:
-    """The clone to blame in, and the fixes' commits whose parent it lacks even after a fetch.
+@dataclass(frozen=True)
+class Clone:
+    path: Path
+    missing: Mapping[str, str]  # merge commit -> why the clone lacks its parent, for the fixes it cannot serve
+
+
+def prepare(gh: GitHub, repo: str, fixes: Sequence[Pull], local: Path | None, state: Path) -> Clone:
+    """The clone to blame in, and why it cannot serve the fixes whose commit it lacks.
 
     Reuses the local clone when there is one, else keeps a bare clone under the state directory. A clone is fetched only
-    when a fix's parent is missing. Raises OutcomesError when no clone can be had.
+    when a fix's parent is missing, and a fetch that fails costs only the fixes it would have served: the others are blamed.
+    Raises OutcomesError when no clone can be had.
     """
     host, env = gh.host, gh.env(fixes[0].account)
     auth = ("-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")  # the account's token, not a prompt
@@ -420,14 +427,14 @@ def prepare(gh: GitHub, repo: str, fixes: Sequence[Pull], local: Path | None, st
     elif local is None and (why := shallow_reason(host, path)):  # a clone of forge's own, found shallow
         raise OutcomesError(f"{path} is {why}: remove it, and forge clones {repo} in full")
     missing = [f for f in fixes if not has_parent(host, path, f.merge_commit)]
+    why = "although it was just cloned"
     if missing and not cloned:
         host.log(f"fetching {repo} into {path}")
         refspec = "+refs/heads/*:refs/remotes/origin/*"
         done = git(host, path, *auth, "fetch", "--quiet", "--no-tags", "origin", refspec, env=env, timeout=CLONE_SECONDS)
-        if done.code != 0:
-            raise OutcomesError(f"git fetch of {repo} in {path} failed: {gh.reason(done)}")
-        missing = [f for f in missing if not has_parent(host, path, f.merge_commit)]
-    return path, {f.merge_commit for f in missing}
+        why = "even after a fetch" if done.code == 0 else f"and git fetch failed: {gh.reason(done)}"
+        missing = [f for f in missing if not has_parent(host, path, f.merge_commit)]  # a fetch that failed may have brought some
+    return Clone(path, {f.merge_commit: why for f in missing})
 
 
 def old_ranges(host: Host, clone: Path, commit: str) -> list[tuple[str, int, int]]:
@@ -578,21 +585,20 @@ def attribute(
     work: list[tuple[Pull, Path]] = []
     for repo, fixes in sorted(by_repo.items()):
         try:
-            clone, missing = prepare(gh, repo, fixes, local.get(repo.lower()), state)
+            clone = prepare(gh, repo, fixes, local.get(repo.lower()), state)
         except OutcomesError as e:
             result.update({f.id: Attribution("no-clone", detail=str(e)) for f in fixes})
             continue
         notes += [
-            f"{repo}: not blamed in {why} (blame would stop at its boundary); blamed in {clone} instead"
+            f"{repo}: not blamed in {why} (blame would stop at its boundary); blamed in {clone.path} instead"
             for why in skipped.get(repo.lower(), ())
         ]
         for fix in fixes:
-            if fix.merge_commit in missing:
-                result[fix.id] = Attribution(
-                    "commit-missing", detail=f"the parent of {fix.merge_commit[:10]} is not in {clone}, even after a fetch"
-                )
+            if why := clone.missing.get(fix.merge_commit):
+                detail = f"the parent of {fix.merge_commit[:10]} is not in {clone.path}, {why}"
+                result[fix.id] = Attribution("commit-missing", detail=detail)
             else:
-                work.append((fix, clone))
+                work.append((fix, clone.path))
     host.log(f"blaming {len(work)} fixes in {len(by_repo)} repos")
 
     def blame(item: tuple[Pull, Path]) -> Attribution | Blamed:
