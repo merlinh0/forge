@@ -269,26 +269,46 @@ def test_entries_say_where_each_item_stands_oldest_first(tmp_path: Path) -> None
 def test_prune_removes_only_old_items_that_are_settled(tmp_path: Path) -> None:
     old = NOW - timedelta(days=31)
     done = put(tmp_path, key="done", now=old)
+    rejected = put(tmp_path, key="rejected", now=old)
     failed = put(tmp_path, key="failed", now=old)
     report = put(tmp_path, key="report", kind="report", now=old)
     waiting = put(tmp_path, key="waiting", now=old)
     recent = put(tmp_path, key="recent", now=NOW - timedelta(days=29))
     for item in (done, failed, recent):
         answer(tmp_path, item, "approve")
-    inbox.apply(tmp_path, done.id, {"forge learn": lambda i, a: "ok"}, NOW)
-    inbox.apply(tmp_path, recent.id, {"forge learn": lambda i, a: "ok"}, NOW)
+    answer(tmp_path, rejected, "reject")
+    for item in (done, rejected, recent):
+        inbox.apply(tmp_path, item.id, {"forge learn": lambda i, a: "ok"}, NOW)
 
     def refuse(i: Item, a: str) -> str:
         raise ApplyFailed("no")
 
-    inbox.apply(tmp_path, failed.id, {"forge learn": refuse}, NOW)  # a failed result is a result: pruned after 30 days
+    inbox.apply(tmp_path, failed.id, {"forge learn": refuse}, NOW)  # approved, and the effect failed: it is not settled
 
     gone = inbox.prune(tmp_path, NOW)
 
-    assert sorted(gone) == sorted([done.id, failed.id, report.id])
-    assert sorted(p.name for p in inbox.directory(tmp_path).iterdir()) == sorted(
-        [f"{waiting.id}.json", f"{recent.id}.json", f"{recent.id}.answer", f"{recent.id}.result"]
-    )
+    assert sorted(gone) == sorted([done.id, rejected.id, report.id])
+    answered = ("json", "answer", "result")
+    expected = {f"{failed.id}.{e}" for e in answered} | {f"{waiting.id}.json"} | {f"{recent.id}.{e}" for e in answered}
+    assert {p.name for p in inbox.directory(tmp_path).iterdir()} == expected
+
+
+def test_a_failed_approval_is_still_there_to_be_applied_again_and_goes_when_it_worked(tmp_path: Path) -> None:
+    item = put(tmp_path, now=NOW - timedelta(days=90))
+    answer(tmp_path, item, "approve")
+    effects = iter([ApplyFailed("render exited 1"), "rendered"])
+
+    def flaky(got: Item, choice: str) -> str:
+        outcome = next(effects)
+        if isinstance(outcome, ApplyFailed):
+            raise outcome
+        return outcome
+
+    assert not inbox.apply(tmp_path, item.id, {"forge learn": flaky}, NOW).ok
+    assert inbox.prune(tmp_path, NOW) == []  # 90 days on, the approval has still not happened: nothing may erase it
+
+    assert inbox.apply(tmp_path, item.id, {"forge learn": flaky}, NOW).ok  # the owner fixed the render and applied it again
+    assert inbox.prune(tmp_path, NOW) == [item.id]
 
 
 def test_forge_inbox_list_and_apply(home: Path, ctx: tuple[Context, list[str]]) -> None:

@@ -370,13 +370,14 @@ def entries(state_dir: Path) -> list[Entry]:
 
 
 def prune(state_dir: Path, now: datetime) -> list[str]:
-    """Delete the items older than PRUNE_AFTER that are settled: they have a result, or need no answer."""
+    """Delete the items older than PRUNE_AFTER that are settled: their effect worked (or the answer was a rejection), or they
+    need no answer. An approval whose effect failed is the only trace of what the owner asked for: it stays until applied."""
     gone: list[str] = []
     for entry in entries(state_dir):
         item = entry.item
         if item is None:
             continue
-        settled = entry.result is not None or not item.actions
+        settled = (entry.result is not None and entry.result.ok) or not item.actions
         if not settled or now - item.created_at <= PRUNE_AFTER:
             continue
         for suffix in ("json", "answer", "result"):
