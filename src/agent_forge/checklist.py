@@ -508,6 +508,14 @@ class _Yaml:
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
 
+def _lines(text: str) -> list[str]:
+    """The lines of `text`: a line feed, or a CR and a line feed, ends one; a lone CR, a form feed or U+2028 stays in it."""
+    lines = re.split(r"\r?\n", text)
+    if lines[-1] == "":  # the text ended with a line break, or is empty
+        lines.pop()
+    return lines
+
+
 def _path(raw: str, prefixed: bool = True) -> str:
     """A path as a diff line spells it: quoted when odd, `a/` or `b/` in front on ---/+++ lines."""
     raw = raw.split("\t", 1)[0]  # git ends a path that contains spaces with a tab
@@ -533,7 +541,7 @@ def parse_diff(text: str) -> Change:
     """Changed files and added lines of a git-style unified diff. Text before the first file header is ignored."""
     paths: dict[str, None] = {}
     added: list[str] = []
-    lines = re.split(r"\r?\n", text)
+    lines = _lines(text)
     old = new = 0  # lines the current hunk still has to give
     header: str | None = None  # from `diff --git` or `rename to`: the path, unless ---/+++ lines name it
     minus: str | None = None
@@ -566,15 +574,15 @@ def parse_diff(text: str) -> Change:
 
 
 def _git(cwd: Path, *args: str) -> str:
+    """Git's output as text, read as bytes first: text mode would turn a lone CR in a patch into a line break."""
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
-        )
+        proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, check=False)
     except FileNotFoundError as e:
         raise ChecklistError("git is not installed") from e
     if proc.returncode != 0:
-        raise ChecklistError(f"`git {' '.join(args)}` failed: {(proc.stderr.strip() or proc.stdout.strip())[-500:]}")
-    return proc.stdout
+        said = (proc.stderr.strip() or proc.stdout.strip()).decode("utf-8", "replace")
+        raise ChecklistError(f"`git {' '.join(args)}` failed: {said[-500:]}")
+    return proc.stdout.decode("utf-8", "replace")
 
 
 def git_change(base: str, cwd: Path) -> Change:
@@ -596,7 +604,7 @@ def git_change(base: str, cwd: Path) -> Change:
         if file.is_file() and file.stat().st_size <= UNTRACKED_BYTES:
             data = file.read_bytes()
             if b"\0" not in data[:8000]:
-                added += data.decode("utf-8", "replace").splitlines()
+                added += _lines(data.decode("utf-8", "replace"))
     return Change(tuple(paths), tuple(added))
 
 

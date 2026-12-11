@@ -496,6 +496,26 @@ def test_git_change_reads_the_diff_whatever_the_users_git_config_says(repo: Path
     assert "dir named a" in change.added
 
 
+def test_git_change_keeps_a_lone_cr_and_other_separators_inside_their_line(repo: Path) -> None:
+    put(
+        repo, "app/keep.ts", b"export const keep = 1;\none\rCR\nawait fetch(url)\n"
+    )  # tracked and edited: git prints the CR as is
+    put(repo, "notes/odd.txt", b"u1\rCR\nu2\x0cFF\nu3\xe2\x80\xa8LS\nu4\r\nu5\n")  # untracked: CR, form feed, U+2028, CR LF
+    put(repo, "notes/odd\rname.txt", b"in a name with a CR\n")  # `ls-files -z` lists it as is
+
+    change = checklist.git_change("main", repo)
+
+    assert "notes/odd\rname.txt" in change.paths
+    assert sorted(change.added) == sorted(
+        [
+            *["two changed", "three", "export const rows = db.find().limit(5);"],  # the branch's own commit
+            *["one\rCR", "await fetch(url)"],
+            *["u1\rCR", "u2\x0cFF", "u3\u2028LS", "u4", "u5"],  # a CR LF ends a line and leaves no CR behind
+            "in a name with a CR",
+        ]
+    )
+
+
 def test_git_change_with_an_unknown_base_says_what_git_said(repo: Path) -> None:
     with pytest.raises(ChecklistError, match=r"merge-base.*no-such-branch"):
         checklist.git_change("no-such-branch", repo)
@@ -567,12 +587,24 @@ def profile(home: Path) -> Path:
     return write_profile(home / ".config/forge/profile", {"checklist.yml": CHECKLIST})
 
 
+@pytest.fixture
+def fetch_profile(home: Path) -> Path:
+    """A profile whose one item fires on an added line `await fetch(`."""
+    text = one_item(id="id: fetches", trigger=trig("diff: ['await fetch\\(']"))
+    return write_profile(home / ".config/forge/profile", {"checklist.yml": text})
+
+
 def run(ctx: tuple[Context, list[str]], *argv: str, cwd: Path | None = None) -> tuple[int, str]:
     """Runs forge with `cwd` as its working directory (the home, which is no repository, by default)."""
     context, out = ctx
     out.clear()
     code = main(list(argv), dataclasses.replace(context, cwd=cwd or context.home))
     return code, "\n".join(out)
+
+
+def stdin_of(monkeypatch: pytest.MonkeyPatch, raw: bytes) -> None:
+    """Makes `raw` what forge finds on stdin: a text wrapper over the bytes, as a pipe gives it."""
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8"))
 
 
 def test_match_prints_the_checklist_for_a_diff_file(profile: Path, tmp_path: Path, ctx: tuple[Context, list[str]]) -> None:
@@ -605,7 +637,7 @@ def test_match_says_when_the_repository_is_unknown(profile: Path, tmp_path: Path
 
 
 def test_match_json_from_stdin(profile: Path, ctx: tuple[Context, list[str]], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("sys.stdin", io.StringIO(DIFF))
+    stdin_of(monkeypatch, DIFF.encode())
 
     code, text = run(ctx, "checklist", "match", "--diff", "-", "--format", "json", "--repo", "acme/shop")
 
@@ -615,6 +647,36 @@ def test_match_json_from_stdin(profile: Path, ctx: tuple[Context, list[str]], mo
     (item,) = report["items"]
     assert item["id"] == "paginate" and item["enforcement"] == "prose" and item["guard"] is None
     assert item["matched"] == {"paths": ["apps/api/route.ts"], "diff": ["\\.limit\\("]}
+
+
+DIFFS_AS_BYTES = {  # two added lines each: the second is the one the item looks for
+    "lone-cr": b"--- a/x.ts\n+++ b/x.ts\n@@ -0,0 +1,2 @@\n+one\rCR\n+await fetch(url)\n",
+    "crlf-line-ends": b"--- a/x.ts\r\n+++ b/x.ts\r\n@@ -0,0 +1,2 @@\r\n+one\r\n+await fetch(url)\r\n",
+    "not-utf-8": b"--- a/x.ts\n+++ b/x.ts\n@@ -0,0 +1,2 @@\n+caf\xe9 \xff\xfe\n+await fetch(url)\n",
+}
+
+
+@pytest.mark.parametrize("raw", DIFFS_AS_BYTES.values(), ids=DIFFS_AS_BYTES)
+@pytest.mark.parametrize("source", ["file", "stdin"])
+def test_match_reads_a_diff_as_bytes(
+    fetch_profile: Path, tmp_path: Path, ctx: tuple[Context, list[str]], monkeypatch: pytest.MonkeyPatch, source: str, raw: bytes
+) -> None:
+    name = "-"
+    if source == "stdin":
+        stdin_of(monkeypatch, raw)
+    else:
+        name = str(tmp_path / "change.diff")
+        (tmp_path / "change.diff").write_bytes(raw)
+
+    code, text = run(ctx, "checklist", "match", "--diff", name, "--format", "json")
+
+    report = json.loads(text)
+    assert code == 0
+    assert (report["files"], report["added_lines"]) == (
+        1,
+        2,
+    )  # a lone CR does not end a line, a stray byte does not stop the read
+    assert [item["id"] for item in report["items"]] == ["fetches"]
 
 
 def test_match_base_reads_the_repository_it_runs_in(profile: Path, repo: Path, ctx: tuple[Context, list[str]]) -> None:

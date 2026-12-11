@@ -199,10 +199,9 @@ def cmd_checklist_match(args: argparse.Namespace, ctx: Context) -> int:
     if args.diff is None:
         change, source = checklist.git_change(args.base, ctx.cwd), f"the changes since {args.base}"
     else:
-        text = (
-            sys.stdin.read() if args.diff == "-" else Path(args.diff).expanduser().read_text(encoding="utf-8", errors="replace")
-        )
-        change, source = checklist.parse_diff(text), "the diff"
+        # Bytes, not text: text mode turns a lone CR into a line break, and strict decoding dies on a stray byte.
+        raw = sys.stdin.buffer.read() if args.diff == "-" else Path(args.diff).expanduser().read_bytes()
+        change, source = checklist.parse_diff(raw.decode("utf-8", "replace")), "the diff"
     if not change.paths:  # an unreadable diff or a wrong base must not look like "nothing matches"
         raise checklist.ChecklistError(f"no changed file in {source}")
     repo = args.repo or checklist.detect_repo(ctx.cwd)

@@ -203,7 +203,7 @@ forge checklist match --diff change.diff --format json   # for scripts
 ```
 
 - `--base REF` reads the changes since the branch left `REF` (`git merge-base`): commits, uncommitted edits to tracked files, and untracked files (binary or over 1 MB: their path only).
-- `--diff FILE` reads a git-style unified diff, `-` for stdin. Text before the first file header, such as a commit message, is ignored.
+- `--diff FILE` reads a git-style unified diff, `-` for stdin. It is read as bytes: a byte that is not UTF-8 is replaced instead of stopping the read, and only a line feed (or CR LF) ends a line, so a lone CR stays inside its line. Text before the first file header, such as a commit message, is ignored.
 - Without `--repo`, forge reads `owner/name` from the `origin` remote. When it is unknown, items restricted by `repos` are kept and marked as such.
 - A diff with no changed file is an error, so a wrong base or an unreadable diff never looks like "nothing matches".
 
