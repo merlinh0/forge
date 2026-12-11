@@ -132,3 +132,22 @@ test("words become absolute paths from the directory the command runs in", () =>
   assert.equal(afterCd(["cd", "/abs"], "/work"), "/abs");
   assert.deepEqual([afterCd(["cd"], "/work"), afterCd(["cd", "-"], "/work"), afterCd(["ls", "sub"], "/work")], ["/work", "/work", "/work"]);
 });
+
+test("no command line made of shell's special characters, however odd, makes the reader throw or loop", () => {
+  // forge-attribution reads every bash command with it: a throw would block the agent's call.
+  const pieces = ["a", " ", "\n", "'", '"', "\\", "$(", ")", "`", ">", "<", "&", "|", ";", "<<EOF"];
+  let lines = 0;
+  const walk = (prefix: string, depth: number): void => {
+    if (depth === 0) {
+      simpleCommands(prefix);
+      commandsDeep(prefix);
+      lines++;
+      return;
+    }
+    for (const piece of pieces) walk(prefix + piece, depth - 1);
+  };
+
+  for (const depth of [1, 2, 3, 4]) walk("", depth);
+
+  assert.equal(lines, 15 + 15 ** 2 + 15 ** 3 + 15 ** 4);
+});

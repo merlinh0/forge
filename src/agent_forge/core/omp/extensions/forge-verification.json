@@ -2,7 +2,6 @@
   "version": 1,
   "maxBlocksPerSession": 2,
   "optOut": "\\bVerification:\\s*none\\s*\\(\\s*([^)\\n]*[^)\\s])\\s*\\)",
-  "evalCommit": "\\.commit\\(\\s*[^)\\s]",
   "skills": {
     "review": ["review"],
     "verify": ["verify"]

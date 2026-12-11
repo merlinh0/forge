@@ -2,6 +2,8 @@
   "commands": ["\\bgit\\b[^\\n|;&]*\\bcommit\\b", "\\bgh\\s+pr\\s+(?:create|edit)\\b"],
   "messageFileFlag": "(?:^|\\s)(?:-F|--file|--body-file)(?:=|\\s+)(\"[^\"]+\"|'[^']+'|\\S+)",
   "lineBreak": "\\r?\\n|\\\\n",
+  "optionPrefixes": ["^--[\\w-]+=", "^-[A-Za-z]", "^-[A-Za-z]{2}"],
+  "evalCommit": "\\.commit\\(\\s*[^)\\s]",
   "attribution": [
     "^[\\s\"']*co-authored-by:.*(?:noreply@anthropic\\.com|@openai\\.com|cursoragent@cursor\\.com|\\+copilot@users\\.noreply\\.github\\.com|copilot-swe-agent\\[bot\\]|devin-ai-integration\\[bot\\]|@aider\\.chat|gemini-code-assist\\[bot\\])",
     "^[\\s\"']*co-authored-by:\\s*(?:claude|chatgpt|codex|copilot|gemini|cursor|devin|aider|omp)(?:\\s+(?:opus|sonnet|haiku|code|agent|ai|cli|[0-9][\\w.-]*))*\\s*(?:<[^>\\n]*>)?[\\s\"']*$",

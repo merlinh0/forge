@@ -87,5 +87,80 @@
     "name": "aider trailer",
     "command": "git commit -m \"feat: x\n\nCo-authored-by: aider (gpt-5) <noreply@aider.chat>\"",
     "blocked": true
+  },
+  {
+    "name": "second -m on the same line",
+    "command": "git commit -m \"x\" -m \"Co-authored-by: Claude <noreply@anthropic.com>\"",
+    "blocked": true
+  },
+  {
+    "name": "--message flags",
+    "command": "git commit --message \"feat: x\" --message \"Co-authored-by: Claude <noreply@anthropic.com>\"",
+    "blocked": true
+  },
+  {
+    "name": "--message=value",
+    "command": "git commit --message=\"Co-authored-by: Claude <noreply@anthropic.com>\"",
+    "blocked": true
+  },
+  {
+    "name": "-m with its value attached",
+    "command": "git commit -m\"x\" -m\"Co-authored-by: Claude <noreply@anthropic.com>\"",
+    "blocked": true
+  },
+  {
+    "name": "bundled -am",
+    "command": "git commit -am \"Co-authored-by: Claude <noreply@anthropic.com>\"",
+    "blocked": true
+  },
+  {
+    "name": "unquoted value with escaped spaces",
+    "command": "git commit -m x -m Co-authored-by:\\ Claude\\ \\<noreply@anthropic.com\\>",
+    "blocked": true
+  },
+  {
+    "name": "--trailer",
+    "command": "git commit -m \"fix: x\" --trailer \"Co-authored-by: Claude <noreply@anthropic.com>\"",
+    "blocked": true
+  },
+  {
+    "name": "--trailer=value",
+    "command": "git commit -m x --trailer=\"Co-authored-by: Codex <codex@openai.com>\"",
+    "blocked": true
+  },
+  {
+    "name": "one-paragraph PR body",
+    "command": "gh pr create --title t --body \"Generated with Claude Code\"",
+    "blocked": true
+  },
+  {
+    "name": "PR body footer after --body=",
+    "command": "gh pr edit 12 --body=\"🤖 Generated with [Claude Code](https://claude.com/claude-code)\"",
+    "blocked": true
+  },
+  {
+    "name": "unbalanced quote still reads the message",
+    "command": "git commit -m \"x\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+    "blocked": true
+  },
+  {
+    "name": "human second -m",
+    "command": "git commit -m \"x\" -m \"Co-authored-by: Jane Doe <jane@example.com>\"",
+    "blocked": false
+  },
+  {
+    "name": "message that only mentions the trailer",
+    "command": "git commit -m \"docs: say that Co-authored-by: Claude <noreply@anthropic.com> is refused\"",
+    "blocked": false
+  },
+  {
+    "name": "another trailer",
+    "command": "git commit -m x --trailer \"Reviewed-by: Jane Doe <jane@example.com>\"",
+    "blocked": false
+  },
+  {
+    "name": "AI name as the author",
+    "command": "git commit --author \"Claude <noreply@anthropic.com>\" -m x",
+    "blocked": false
   }
 ]

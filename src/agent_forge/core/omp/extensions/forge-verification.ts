@@ -19,6 +19,7 @@
  */
 import { spawnSync } from "node:child_process";
 
+import attribution from "./forge-attribution.json" with { type: "json" };
 import { messageTexts } from "./forge-attribution.ts";
 import { failOpen, loadConfig, logTo, now, sessionOf, stateDir, track } from "./forge-lib/guards.ts";
 import type { Ctx, GuardConfig, Logger } from "./forge-lib/guards.ts";
@@ -45,7 +46,7 @@ const MAX_REASON = 200; // characters of an opt-out reason kept in the log: one 
 const REMOTE = /^(?:[\w+.-]+:\/\/[^/]+\/|[\w.-]+@[\w.-]+:)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/;
 
 const OPT_OUT = new RegExp(data.optOut, "i");
-const EVAL_COMMIT = new RegExp(data.evalCommit);
+const EVAL_COMMIT = new RegExp(attribution.evalCommit); // shared with forge-attribution: one idea of "a commit made through the eval helper"
 const COMMANDS = Object.entries(data.commands).map(([kind, patterns]) => ({
   kind,
   patterns: patterns.map(p => new RegExp(`^${data.runner}(?:${p})`)),
