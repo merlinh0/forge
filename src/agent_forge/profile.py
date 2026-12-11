@@ -59,6 +59,54 @@ class Outcomes:
     timezone: ZoneInfo  # where days and ISO weeks begin
 
 
+WEEKDAYS = (
+    "mon",
+    "tue",
+    "wed",
+    "thu",
+    "fri",
+    "sat",
+    "sun",
+)  # as `[learn] weekday` and `[schedule]` spell them; index = date.weekday()
+
+
+@dataclass(frozen=True)
+class Learn:
+    """`[learn]`: what `forge learn` asks, replays and writes. Every number is the profile's decision: none has a default."""
+
+    model: str  # omp --model of the calls that label a fix and draft a rule; the thinking level goes after a colon
+    max_cost: float  # USD per run: model calls, replays and judges together
+    overlap_days: int  # days before the bookmark that each window reaches back, so late attributions are seen
+    min_occurrences: int  # fixes behind a candidate rule before it is proposed
+    weekday: int  # the day of the week the report also carries the outcomes summary, 0 = Monday
+    suite: str  # the bench suite (bench/<suite>.toml) whose model, spending cap, time limit and arms the replay uses
+    arm: str  # the adopted review arm, replayed on each introducing PR
+    cases: Path  # the cases file a new eval case is appended to
+    render: str | None  # shell command run in the profile after the cases file changes: renders the suite files
+    setup: str  # shell command that lays the change next to the checkout: {clone}, {sha} and {repo}
+    judge: str  # shell command that grades the review of one case: {case}
+    diff_chars: int | None  # characters of one diff sent to a model; None: learn.DIFF_CHARS
+
+
+@dataclass(frozen=True)
+class When:
+    """A time of day, on one weekday or every day, on the wall clock of `[schedule] timezone`."""
+
+    hour: int
+    minute: int
+    weekday: int | None  # 0 = Monday ... 6 = Sunday; None: every day
+
+
+@dataclass(frozen=True)
+class Schedule:
+    """`[schedule]`: the launchd jobs `forge schedule` installs."""
+
+    label: str  # launchd label prefix: the jobs are `<label>.learn` and `<label>.scout`
+    timezone: ZoneInfo  # whose wall clock the times are; the Mac must be set to it (launchd runs on local time)
+    learn: When | None
+    scout: When | None
+
+
 @dataclass(frozen=True)
 class Profile:
     root: Path
@@ -71,6 +119,8 @@ class Profile:
     # omp setting keys forge owns. A table value owns only its entries of that record setting, not the whole record.
     omp_settings: dict[str, object]
     outcomes: Outcomes | None = None
+    learn: Learn | None = None
+    schedule: Schedule | None = None
 
 
 def load(root: Path) -> Profile:
@@ -83,7 +133,7 @@ def load(root: Path) -> Profile:
     except tomllib.TOMLDecodeError as e:
         raise ProfileError(f"{manifest}: {e}") from e
 
-    _only_keys(data, {"version", "plugin", "claude", "omp", "outcomes"}, str(manifest))
+    _only_keys(data, {"version", "plugin", "claude", "omp", "outcomes", "learn", "schedule"}, str(manifest))
     if data.get("version") != SCHEMA_VERSION:
         raise ProfileError(f"{manifest}: version must be {SCHEMA_VERSION}, got {data.get('version')!r}")
     claude = _table(data.get("claude", {}), f"{manifest} [claude]")
@@ -98,6 +148,10 @@ def load(root: Path) -> Profile:
     outcomes = None
     if "outcomes" in data:
         outcomes = _outcomes(_table(data["outcomes"], f"{manifest} [outcomes]"), f"{manifest} [outcomes]")
+    learn = _learn(_table(data["learn"], f"{manifest} [learn]"), f"{manifest} [learn]", root) if "learn" in data else None
+    schedule = (
+        _schedule(_table(data["schedule"], f"{manifest} [schedule]"), f"{manifest} [schedule]") if "schedule" in data else None
+    )
 
     entries = data.get("plugin", [])
     if not isinstance(entries, list):
@@ -120,6 +174,8 @@ def load(root: Path) -> Profile:
         claude_settings=settings,
         omp_settings=omp_settings,
         outcomes=outcomes,
+        learn=learn,
+        schedule=schedule,
     )
 
 
@@ -201,11 +257,94 @@ def _outcomes(table: dict[str, object], where: str) -> Outcomes:
         raise ProfileError(f"{where}: accounts: {bad!r} is not a GitHub login")
     if len({a.lower() for a in accounts}) != len(accounts):
         raise ProfileError(f"{where}: accounts lists a login twice")
-    name = table.get("timezone", "UTC")
+    zone = _zone(table.get("timezone", "UTC"), where)
+    return Outcomes(accounts=accounts, clones=_strings(table.get("clones", []), f"{where}: clones"), timezone=zone)
+
+
+def _zone(value: object, where: str) -> ZoneInfo:
     try:
-        zone = ZoneInfo(name) if isinstance(name, str) else None
+        zone = ZoneInfo(value) if isinstance(value, str) else None
     except (ZoneInfoNotFoundError, ValueError, OSError):
         zone = None
     if zone is None:
-        raise ProfileError(f"{where}: timezone must be an IANA name such as Europe/Paris, got {name!r}")
-    return Outcomes(accounts=accounts, clones=_strings(table.get("clones", []), f"{where}: clones"), timezone=zone)
+        raise ProfileError(f"{where}: timezone must be an IANA name such as Europe/Paris, got {value!r}")
+    return zone
+
+
+def _command(table: dict[str, object], key: str, where: str, *placeholders: str) -> str:
+    value = table.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ProfileError(f"{where}: {key} must be a shell command, got {value!r}")
+    if missing := [p for p in placeholders if p not in value]:
+        raise ProfileError(f"{where}: {key} must contain {', '.join(missing)}: {value!r}")
+    return value
+
+
+def _count(table: dict[str, object], key: str, least: int, where: str) -> int:
+    value = table.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < least:
+        raise ProfileError(f"{where}: {key} must be a whole number of at least {least}, got {value!r}")
+    return value
+
+
+def _word(table: dict[str, object], key: str, where: str) -> str:
+    value = table.get(key)
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.@:/-]+", value):
+        raise ProfileError(f"{where}: {key} must be a name without spaces, got {value!r}")
+    return value
+
+
+def _learn(table: dict[str, object], where: str, root: Path) -> Learn:
+    keys = {"model", "max_cost", "overlap_days", "min_occurrences", "weekday", "suite", "arm", "cases"}
+    _only_keys(table, keys | {"render", "setup", "judge", "diff_chars"}, where)
+    max_cost = table.get("max_cost")
+    if isinstance(max_cost, bool) or not isinstance(max_cost, int | float) or max_cost <= 0:
+        raise ProfileError(f"{where}: max_cost is required: the USD a run may spend, a positive number, got {max_cost!r}")
+    weekday = table.get("weekday")
+    if weekday not in WEEKDAYS:
+        raise ProfileError(f"{where}: weekday must be one of {', '.join(WEEKDAYS)}, got {weekday!r}")
+    cases = table.get("cases")
+    if not isinstance(cases, str) or not cases:
+        raise ProfileError(f"{where}: cases must be the path of the cases file, got {cases!r}")
+    render = table.get("render")
+    if render is not None and (not isinstance(render, str) or not render.strip()):
+        raise ProfileError(f"{where}: render must be a shell command, got {render!r}")
+    diff_chars = table.get("diff_chars")
+    if diff_chars is not None and (isinstance(diff_chars, bool) or not isinstance(diff_chars, int) or diff_chars < 1000):
+        raise ProfileError(f"{where}: diff_chars must be a whole number of at least 1000, got {diff_chars!r}")
+    return Learn(
+        model=_word(table, "model", where),
+        max_cost=float(max_cost),
+        overlap_days=_count(table, "overlap_days", 0, where),
+        min_occurrences=_count(table, "min_occurrences", 1, where),
+        weekday=WEEKDAYS.index(cast(str, weekday)),
+        suite=_word(table, "suite", where),
+        arm=_word(table, "arm", where),
+        cases=(root / Path(cases).expanduser()).resolve(),
+        render=render,
+        setup=_command(table, "setup", where, "{clone}", "{sha}"),
+        judge=_command(table, "judge", where, "{case}"),
+        diff_chars=diff_chars,
+    )
+
+
+def _when(value: object, where: str) -> When | None:
+    if value is None:
+        return None
+    found = (
+        re.fullmatch(r"(?:(mon|tue|wed|thu|fri|sat|sun) )?([01]\d|2[0-3]):([0-5]\d)", value) if isinstance(value, str) else None
+    )
+    if found is None:
+        raise ProfileError(f"{where} must look like '02:30' (every day) or 'mon 03:30' (weekly), got {value!r}")
+    return When(int(found[2]), int(found[3]), None if found[1] is None else WEEKDAYS.index(found[1]))
+
+
+def _schedule(table: dict[str, object], where: str) -> Schedule:
+    _only_keys(table, {"label", "timezone", "learn", "scout"}, where)
+    label = table.get("label")
+    if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", label):
+        raise ProfileError(f"{where}: label must be a launchd label prefix such as 'com.example.forge', got {label!r}")
+    learn, scout = _when(table.get("learn"), f"{where}: learn"), _when(table.get("scout"), f"{where}: scout")
+    if learn is None and scout is None:
+        raise ProfileError(f"{where}: set learn, scout or both: the jobs forge schedule installs")
+    return Schedule(label=label, timezone=_zone(table.get("timezone"), where), learn=learn, scout=scout)

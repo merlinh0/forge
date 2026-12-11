@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import write_profile
 
-from agent_forge.profile import ProfileError, load
+from agent_forge.profile import ProfileError, Schedule, When, load
 
 PONYTAIL = '[[plugin]]\nid = "ponytail@ponytail"\nmarketplace = "DietrichGebert/ponytail"\n'
 
@@ -98,3 +99,118 @@ def test_outcomes_default_to_utc_and_are_absent_without_their_table(tmp_path: Pa
     assert load(write_profile(tmp_path / "bare", {})).outcomes is None
     outcomes = load(write_profile(tmp_path / "accounts", {"forge.toml": 'version = 1\n[outcomes]\naccounts = ["me"]\n'})).outcomes
     assert outcomes is not None and (outcomes.clones, outcomes.timezone.key) == ((), "UTC")
+
+
+LEARN = (
+    'model = "anthropic/claude-opus-5-5:low"\nmax_cost = 3\noverlap_days = 3\nmin_occurrences = 2\nweekday = "mon"\n'
+    'suite = "review"\narm = "triggered-v2"\ncases = "bench/review/cases.json"\n'
+    'setup = "git -C {clone} diff {sha}^1 {sha} > ../change.diff"\njudge = "python3 judge.py {case}"\n'
+)
+
+
+def test_loads_the_learn_table_with_its_paths_resolved_against_the_profile(tmp_path: Path) -> None:
+    toml = f'version = 1\n[learn]\n{LEARN}render = "make suites"\ndiff_chars = 5000\n'
+    learn = load(write_profile(tmp_path, {"forge.toml": toml})).learn
+
+    assert learn is not None
+    assert (learn.model, learn.max_cost, learn.overlap_days, learn.min_occurrences) == (
+        "anthropic/claude-opus-5-5:low",
+        3.0,
+        3,
+        2,
+    )
+    assert (learn.weekday, learn.suite, learn.arm, learn.render, learn.diff_chars) == (
+        0,
+        "review",
+        "triggered-v2",
+        "make suites",
+        5000,
+    )
+    assert learn.cases == (tmp_path / "bench/review/cases.json").resolve()
+    assert load(write_profile(tmp_path / "bare", {})).learn is None
+
+
+def test_a_learn_table_without_render_or_diff_chars_leaves_them_unset(tmp_path: Path) -> None:
+    learn = load(write_profile(tmp_path, {"forge.toml": f"version = 1\n[learn]\n{LEARN}"})).learn
+    assert learn is not None and (learn.render, learn.diff_chars) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("max_cost = 3\n", "max_cost is required"),  # replaced below: a table without it
+        ("overlap_days = 3\n", "overlap_days must be a whole number of at least 0"),
+        ("min_occurrences = 2\n", "min_occurrences must be a whole number of at least 1"),
+        ('weekday = "mon"\n', "weekday must be one of mon, tue"),
+        ('model = "anthropic/claude-opus-5-5:low"\n', "model must be a name without spaces"),
+        ('suite = "review"\n', "suite must be a name without spaces"),
+        ('arm = "triggered-v2"\n', "arm must be a name without spaces"),
+        ('cases = "bench/review/cases.json"\n', "cases must be the path of the cases file"),
+        ('setup = "git -C {clone} diff {sha}^1 {sha} > ../change.diff"\n', "setup must be a shell command"),
+        ('judge = "python3 judge.py {case}"\n', "judge must be a shell command"),
+    ],
+)
+def test_every_number_and_name_of_the_learn_table_is_required(tmp_path: Path, change: str, message: str) -> None:
+    assert change in LEARN
+    toml = "version = 1\n[learn]\n" + LEARN.replace(change, "")
+
+    with pytest.raises(ProfileError, match=message):
+        load(write_profile(tmp_path, {"forge.toml": toml}))
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("max_cost = 3", "max_cost = 0", "max_cost is required"),
+        ("max_cost = 3", 'max_cost = "3"', "max_cost is required"),
+        ("overlap_days = 3", "overlap_days = -1", "overlap_days must be a whole number of at least 0"),
+        ("overlap_days = 3", "overlap_days = 1.5", "overlap_days must be a whole number"),
+        ("min_occurrences = 2", "min_occurrences = 0", "min_occurrences must be a whole number of at least 1"),
+        ('weekday = "mon"', 'weekday = "monday"', "weekday must be one of"),
+        ('model = "anthropic/claude-opus-5-5:low"', 'model = "opus please"', "model must be a name without spaces"),
+        ("{case}", "case", "judge must contain {case}"),
+        ("{sha}^1 {sha}", "x", "setup must contain {sha}"),
+        ('arm = "triggered-v2"', 'arm = "triggered-v2"\ncolour = "red"', "unknown key.s. colour"),
+    ],
+)
+def test_a_learn_table_with_a_wrong_value_names_the_key(tmp_path: Path, old: str, new: str, message: str) -> None:
+    assert old in LEARN
+    toml = "version = 1\n[learn]\n" + LEARN.replace(old, new)
+
+    with pytest.raises(ProfileError, match=message.replace("{", r"\{").replace("}", r"\}")):
+        load(write_profile(tmp_path, {"forge.toml": toml}))
+
+
+def test_loads_the_schedule_table(tmp_path: Path) -> None:
+    toml = (
+        'version = 1\n[schedule]\nlabel = "com.example.forge"\ntimezone = "Europe/Paris"\nlearn = "02:30"\nscout = "sun 23:05"\n'
+    )
+    schedule = load(write_profile(tmp_path, {"forge.toml": toml})).schedule
+
+    assert schedule is not None and (schedule.label, schedule.timezone.key) == ("com.example.forge", "Europe/Paris")
+    assert (schedule.learn, schedule.scout) == (When(2, 30, None), When(23, 5, 6))
+    only_learn = 'version = 1\n[schedule]\nlabel = "x"\ntimezone = "UTC"\nlearn = "00:00"\n'
+    assert load(write_profile(tmp_path / "one", {"forge.toml": only_learn})).schedule == Schedule(
+        "x", ZoneInfo("UTC"), When(0, 0, None), None
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ('timezone = "UTC"\nlearn = "02:30"\n', "label must be a launchd label prefix"),
+        ('label = "com example"\ntimezone = "UTC"\nlearn = "02:30"\n', "label must be a launchd label prefix"),
+        ('label = "x"\nlearn = "02:30"\n', "timezone must be an IANA name"),
+        ('label = "x"\ntimezone = "Mars/Olympus"\nlearn = "02:30"\n', "timezone must be an IANA name"),
+        ('label = "x"\ntimezone = "UTC"\n', "set learn, scout or both"),
+        ('label = "x"\ntimezone = "UTC"\nlearn = "2:30"\n', "learn must look like '02:30'"),
+        ('label = "x"\ntimezone = "UTC"\nlearn = "24:00"\n', "learn must look like '02:30'"),
+        ('label = "x"\ntimezone = "UTC"\nlearn = "02:60"\n', "learn must look like '02:30'"),
+        ('label = "x"\ntimezone = "UTC"\nscout = "monday 03:00"\n', "scout must look like '02:30'"),
+        ('label = "x"\ntimezone = "UTC"\nlearn = 230\n', "learn must look like '02:30'"),
+        ('label = "x"\ntimezone = "UTC"\nlearn = "02:30"\nnightly = true\n', "unknown key.s. nightly"),
+    ],
+)
+def test_a_schedule_table_with_a_wrong_value_names_the_key(tmp_path: Path, body: str, message: str) -> None:
+    with pytest.raises(ProfileError, match=message):
+        load(write_profile(tmp_path, {"forge.toml": f"version = 1\n[schedule]\n{body}"}))
