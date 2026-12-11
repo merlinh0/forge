@@ -160,7 +160,7 @@ forge outcomes --since 2026-01-01 --until 2026-12-10 --format json    # every fi
 
 `--since` and `--until` are days in `timezone`, both included. `--until` defaults to today, `--since` to the Monday seven weeks before `--until`'s week.
 
-A fix is attributed with the method of the review eval: `git blame --first-parent` at the fix's first parent over the lines the fix changed or deleted (tests, docs, lock and data files left out). `--first-parent` makes a line belong to the commit that brought it into the branch, so a PR merged with a merge commit owns its lines as one, whatever its number of commits. The commit that owns most of them is the suspect; the PR that merged it is the introducing PR. Each fix gets a status:
+A fix is attributed with the method of the review eval: `git blame --first-parent` at the fix's first parent over the lines the fix changed or deleted (tests, docs, lock and data files left out; a renamed file counts only the lines that changed in it, read under its old name). `--first-parent` makes a line belong to the commit that brought it into the branch, so a PR merged with a merge commit owns its lines as one, whatever its number of commits. The commit that owns most of them is the suspect; the PR that merged it is the introducing PR. Each fix gets a status:
 
 | Status | Meaning |
 |---|---|

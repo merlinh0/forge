@@ -433,9 +433,11 @@ def prepare(gh: GitHub, repo: str, fixes: Sequence[Pull], local: Path | None, st
 def old_ranges(host: Host, clone: Path, commit: str) -> list[tuple[str, int, int]]:
     """(file, first line, count) in the commit's first parent for each hunk the commit changed or deleted.
 
-    A hunk that only inserts has count 0: it is blamed on its two neighbours. Files SKIP names are left out.
+    A hunk that only inserts has count 0: it is blamed on its two neighbours. Files SKIP names are left out. A renamed file is
+    read under its old name, which is where the first parent has it, and only for the lines that changed: a pure rename has
+    no hunk. Without rename detection the old file would read as deleted, and every one of its lines as changed.
     """
-    flags = ("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--diff-filter=MD")
+    flags = ("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--find-renames", "--diff-filter=MDR")
     # Explicit prefixes: diff.noprefix and diff.mnemonicPrefix would break the `--- a/` parse below.
     done = git(host, clone, *flags, "--src-prefix=a/", "--dst-prefix=b/", f"{commit}^1", commit)
     if done.code != 0:

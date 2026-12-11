@@ -757,6 +757,27 @@ def test_a_search_result_without_line_counts_is_refused(world: World, home: Path
     assert "acme/app#1: `additions` should be a int" in capsys.readouterr().err
 
 
+def test_a_renamed_file_is_blamed_for_the_lines_that_changed_not_for_all_of_them(world: World) -> None:
+    repo = world.repo("acme/renames")
+    first = "".join(f"o{i}\n" for i in range(1, 8))
+    last = "".join(f"o{i}\n" for i in range(8, 11))
+    world.commit(repo, "feat: first lines", {"src/old.ts": first, "src/pure.ts": numbered("p")})
+    second = world.commit(repo, "feat: last lines", {"src/old.ts": first + last})
+    moves: Files = {
+        "src/old.ts": None,
+        "src/new.ts": (first + last).replace("o9\n", "o9-fixed\n"),  # moved, one line changed
+        "src/pure.ts": None,
+        "src/pure2.ts": numbered("p"),  # moved, untouched
+    }
+    fix = world.commit(repo, "fix: move and fix", moves)
+    pull = bare_pull("acme/renames", 1, "fix: move and fix", datetime(2026, 1, 14, tzinfo=UTC), fix)
+
+    # The old name, where the first parent has the file, and nothing at all for the pure rename.
+    assert outcomes.old_ranges(world.host(), repo, fix) == [("src/old.ts", 9, 1)]
+    # Line 9 belongs to the second commit. Counting the whole moved files, the first commit's lines would outweigh it.
+    assert outcomes.blame_fix(world.host(), repo, pull) == outcomes.Blamed(second, 1.0, 1)
+
+
 def test_old_ranges_survive_awkward_files(world: World) -> None:
     repo = world.repo("acme/ranges")
     sql = "-- drop me\nselect 1;\nselect 2;\nselect 3;\n"
