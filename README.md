@@ -113,6 +113,7 @@ forge only changes what it owns.
 | `forge checklist match (--diff FILE \| --base REF) [--repo OWNER/NAME] [--format md\|json]` | Prints the checklist items whose trigger matches a change (below). |
 | `forge bench init \| run \| report` | Measures what a tool changes before you adopt it (below). |
 | `forge outcomes [--since DAY] [--until DAY] [--format md\|json]` | Reports how often merged PRs needed a fix, and which PR introduced each fixed bug (below). |
+| `forge inbox list \| apply ID` | The items forge proposes or reports (`forge learn`, `forge scout`), and the effect of the answer to one (below). |
 
 ## Bench
 
@@ -208,6 +209,20 @@ forge checklist match --diff change.diff --format json   # for scripts
 - A diff with no changed file is an error, so a wrong base or an unreadable diff never looks like "nothing matches".
 
 forge has no dependencies, so it reads a small subset of YAML itself: block mappings and sequences, plain, `'single'` and `"double"` quoted values, `[a, b]` lists (over several lines too), `|` and `>` blocks, and comments. Anything else, such as anchors, tags, `{a: b}` mappings, tabs or a quoted string spanning lines, is refused with its line number instead of guessed at. Write regexes in single quotes: in double quotes `\.` is not a valid YAML escape. A plain value may hold `: `, which strict YAML parsers reject; quote such values if another tool reads the file. `forge doctor` loads the file and reports an invalid one, and items that can never match.
+
+## Inbox
+
+An automation that needs a decision (`forge learn`, `forge scout`) never acts on its own: it puts an item in the inbox, a directory that [agent-bridge](https://github.com/merlinh0/agent-bridge) shows on Telegram, and the answer comes back by button. `<state>/inbox/` (`~/.local/state/forge/inbox/`; `$XDG_STATE_HOME/forge/inbox/` when set) holds up to three files per item, named by its id:
+
+| File | Written by | Holds |
+|---|---|---|
+| `<id>.json` | forge | `{"version": 1, "id", "kind", "title", "body", "actions", "source", "created_at"}`. `kind` is `checklist-item`, `eval-case`, `model-role`, `report` or `alert`; `title` is one line of at most 120 characters, `body` markdown of at most 3,500; `actions` is `["approve", "reject"]`, or empty for a `report` or an `alert`, which the bot posts once and nobody answers. |
+| `<id>.answer` | the bot | `approve` or `reject`. |
+| `<id>.result` | `forge inbox apply` | `{"ok", "message", "at"}`: what the answer did, in one line. |
+
+The id is 16 lowercase hex digits taken from a hash of the item's idempotency key, so the same work always has the same id: an unanswered item is rewritten in place, an answered one never. File names are checked against that pattern and a symlink is refused, so nothing else in the directory is read. A payload that does not fit the item (the case to append, the model change) stays in the producer's own state, keyed by the id.
+
+`forge inbox apply ID` acts on the answer: the producer's effect on `approve`, a record on `reject`. It exits 0 when that worked, 1 when the effect failed (the message says why, and the next `apply` tries again), and 2 for an unknown id, an item without an answer or without actions, or a bad id. A success is final: a second `apply` returns the stored result and changes nothing. `forge inbox list` shows every item and where it stands: `waiting`, `answered`, `applied`, `rejected`, `failed`, `posted` (a report or an alert) or `invalid` (a file that cannot be read, with the reason). Items older than 30 days that have a result, or need no answer, are pruned.
 
 ## Development
 

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from . import __version__, attribution, bench, checklist, harness, omp_settings, outcomes, plugins, profile, repo, sync
+from . import __version__, attribution, bench, checklist, harness, inbox, omp_settings, outcomes, plugins, profile, repo, sync
 from .harness import Homes
 from .profile import Harness, ProfileError
 
@@ -66,6 +66,7 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
         plugins.PluginError,
         omp_settings.SettingsError,
         bench.BenchError,
+        inbox.InboxError,
         outcomes.OutcomesError,
         OSError,
     ) as e:
@@ -90,6 +91,12 @@ def _at_least_one(value: str) -> int:
 def _repo_name(value: str) -> str:
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", value):
         raise argparse.ArgumentTypeError(f"expected owner/name, got {value!r}")
+    return value
+
+
+def _item_id(value: str) -> str:
+    if not inbox.ID.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"expected an item id of 16 lowercase hex digits, got {value!r}")
     return value
 
 
@@ -180,6 +187,15 @@ def _parser() -> argparse.ArgumentParser:
     outcomes_cmd.add_argument("--until", type=_day, help="last day, YYYY-MM-DD, included (default: today)")
     outcomes_cmd.add_argument("--format", choices=["md", "json"], default="md", help="markdown tables (default) or JSON")
     outcomes_cmd.set_defaults(handler=cmd_outcomes)
+
+    inbox_cmd = commands.add_parser("inbox", help="what forge proposes and reports, and the answers that act on it")
+    inbox_sub = inbox_cmd.add_subparsers(dest="inbox_command", required=True)
+    inbox_sub.add_parser("list", help="the items in the inbox and where each stands").set_defaults(handler=cmd_inbox_list)
+    inbox_apply = inbox_sub.add_parser(
+        "apply", help="act on the answer to an item: its effect on approve, a record on reject; exit 1 when the effect failed"
+    )
+    inbox_apply.add_argument("id", type=_item_id, help="the item's id, 16 lowercase hex digits")
+    inbox_apply.set_defaults(handler=cmd_inbox_apply)
     return parser
 
 
@@ -272,6 +288,33 @@ def cmd_outcomes(args: argparse.Namespace, ctx: Context) -> int:
         for line in outcomes.as_markdown(report):
             ctx.out(line)
     return 1 if report.failed else 0  # the report is printed either way: exit 1 says some fixes are unattributed
+
+
+# --- inbox ----------------------------------------------------------------------------------------
+
+
+def _inbox_handlers(prof: profile.Profile, ctx: Context) -> dict[str, inbox.Handler]:
+    """The effect of an answer, by the `source` of the item. Each producer of items registers its own."""
+    return {}
+
+
+def cmd_inbox_list(args: argparse.Namespace, ctx: Context) -> int:
+    found = inbox.entries(ctx.state_dir)
+    if not found:
+        ctx.out(f"The inbox {ctx.show(inbox.directory(ctx.state_dir))} is empty.")
+    for entry in found:
+        item = entry.item
+        when = item.created_at.strftime("%Y-%m-%d %H:%M") if item else "-"
+        what = f"{item.kind:<14} {item.title}" if item else f"unreadable: {entry.problem}"
+        ctx.out(f"{entry.id}  {entry.state:<8}  {when}  {what}")
+    return 0
+
+
+def cmd_inbox_apply(args: argparse.Namespace, ctx: Context) -> int:
+    prof = profile.load(ctx.profile_dir(args.profile))
+    result = inbox.apply(ctx.state_dir, args.id, _inbox_handlers(prof, ctx), datetime.now(UTC))
+    ctx.out(f"{'ok' if result.ok else 'FAILED'}: {result.message}")
+    return 0 if result.ok else 1
 
 
 # --- init -----------------------------------------------------------------------------------------
