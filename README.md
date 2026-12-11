@@ -113,6 +113,7 @@ forge only changes what it owns.
 | `forge checklist match (--diff FILE \| --base REF) [--repo OWNER/NAME] [--format md\|json]` | Prints the checklist items whose trigger matches a change (below). |
 | `forge bench init \| run \| report` | Measures what a tool changes before you adopt it (below). |
 | `forge outcomes [--since DAY] [--until DAY] [--format md\|json]` | Reports how often merged PRs needed a fix, and which PR introduced each fixed bug (below). |
+| `forge learn [--dry-run] [--since DAY] [--limit N]` | Turns each new merged fix into an eval case, and what reviews keep missing into checklist proposals; nightly, through the inbox (below). |
 | `forge inbox list \| apply ID` | The items forge proposes or reports (`forge learn`, `forge scout`), and the effect of the answer to one (below). |
 
 ## Bench
@@ -211,6 +212,45 @@ forge checklist match --diff change.diff --format json   # for scripts
 - A diff with no changed file is an error, so a wrong base or an unreadable diff never looks like "nothing matches".
 
 forge has no dependencies, so it reads a small subset of YAML itself: block mappings and sequences, plain, `'single'` and `"double"` quoted values, `[a, b]` lists (over several lines too), `|` and `>` blocks, and comments. Anything else, such as anchors, tags, `{a: b}` mappings, tabs or a quoted string spanning lines, is refused with its line number instead of guessed at. Write regexes in single quotes: in double quotes `\.` is not a valid YAML escape. A plain value may hold `: `, which strict YAML parsers reject; quote such values if another tool reads the file. `forge doctor` loads the file and reports an invalid one, and items that can never match.
+
+## Learn
+
+`forge learn` is the outer loop. Every merged fix is evidence about a review that did not catch a bug: it becomes an eval case, and when reviews keep missing the same kind of defect, a proposal for a checklist item. It never adopts anything: it writes [inbox](#inbox) items, and the owner's answer, by button, is what appends a case or a rule.
+
+```toml
+[learn]
+model = "anthropic/claude-opus-5-5:medium"   # labels each fix and drafts rules: omp --model, thinking level after the colon
+max_cost = 8.0                               # USD per run, every paid step together (required)
+overlap_days = 3                             # days before the bookmark that a window reaches back, so late attributions are seen
+min_occurrences = 2                          # fixes behind a candidate rule before it is proposed
+weekday = "mon"                              # the report of that day also carries the outcomes of the last 8 ISO weeks
+suite = "review"                             # bench/review.toml: the replay's model, spending cap, time limit and arms
+arm = "triggered-v2"                         # the adopted review arm, replayed on each introducing PR
+cases = "bench/review/cases.json"            # an approved eval case is appended here (relative to the profile)
+render = "python3 ~/.config/forge/profile/bench/review/build.py suites"  # optional: run in the profile after the cases file changes
+setup = "git -C {clone} log -1 --format=%B {sha} > ../change.diff && git -C {clone} diff {sha}^1 {sha} >> ../change.diff && git init -q && git remote add origin https://bench.invalid/{repo}.git"
+judge = "python3 ~/.config/forge/profile/bench/review/judge.py {case}"
+```
+
+forge keeps no default for any number here: each is a decision, and `[outcomes]` must exist too (accounts, clones, time zone). `forge learn --dry-run` checks the whole configuration (the suite and the arm load) and prints what a run would do, with no model call and nothing written.
+
+**What a run does**, in this order:
+
+1. **Source.** `forge outcomes` over the days from the bookmark minus `overlap_days` to today (the time zone of `[outcomes]`). The first run has no bookmark: `forge learn --since YYYY-MM-DD` names the day it starts from, and every run reads from that day until a window settles. A source that fails is an `alert` item, never "no fixes": `forge outcomes` itself failing, a fix that could not be attributed (`no-clone`, `commit-missing`, `blame-empty`, `lookup-failed`, `diff-mismatch`), or a GitHub read of a pull request that failed. The bookmark stays put. A fix that stays unattributable therefore holds it, and the window grows each night until the cause is fixed (`forge outcomes` says why); to give up on it, remove `<state>/learn/bookmark.json` and run `forge learn --since DAY`.
+2. **Key.** A fix is `<owner/repo>#<fix PR>`. The ledger, `<state>/learn/ledger.jsonl`, records each step's result (and its cost, a failed attempt's too) before the next step begins. A rerun resumes from it and repeats no step it holds as done, so a crash costs at most the step in flight. A torn last line, which is what a crash mid-write leaves, is cut off and reported; any other unreadable line stops the run.
+3. **Steps** for a fix whose introducing PR is one of the accounts' (`ok` in `forge outcomes`; another author's, a direct push and a fix that only adds lines are skipped, with that reason):
+   1. A model labels the defect (`model`): its category (`code-defect`, `spec-change`, `misattributed` or `external`), whether the introducing diff shows it, and the fields of an eval case: defect, location, trigger, severity and what a finding must say to count.
+   2. The fix stops here unless it is a code defect visible in the introducing diff (the reason is recorded).
+   3. The adopted review arm is replayed on the introducing PR as the review suite runs it (`forge bench` internals, a synthetic task, the suite's model, spending cap and time limit), and the judge grades the review. A review that stopped at its spending cap or time limit, or a judge that gave no verdict, is a failed step, not a miss.
+   4. An `eval-case` item: approve appends the case to `cases` with `split` `held-out` and runs `render`.
+   5. When the review missed it, a model drafts a checklist rule (trigger and check, as in [Review checklist](#review-checklist)). forge loads it as a checklist item and runs its trigger on the introducing diff: a rule that would not have fired is a failed step. A rule the checklist already has is skipped. The rule waits as a pending candidate. When one repeats, by the same id or because the model judges a new draft the same rule as a pending one, in at least `min_occurrences` fixes, one `checklist-item` item cites all those fixes. Approve appends it to `checklist.yml` after `checklist.load` validates the result, and marks the cited cases `tune`: they shaped the rule, so they stop being held-out evidence (a case approved later enters as `tune`). A rejected rule is not proposed again.
+4. **Budget.** `max_cost` USD per run. A model call may spend what is left and nothing starts once it is gone; a replay starts only while the suite's per-review cap is left (its judge comes on top). The fixes that wait for the next run are listed in the report. These steps' costs are unmeasured until the first runs: the report prints each run's spend.
+5. **Settled.** The bookmark moves to the start of this run only when every fix in the window is done, skipped with its reason, or failed with its reason, and no source was unavailable. A failed step is tried again by each later run while its fix is inside the window, and shows in each report.
+6. **Report.** Every run ends with one `report` item, a heartbeat: fixes seen, labelled, skipped by reason, replayed (caught and missed), proposals, rules drafted, spend, and the fixes that failed, wait, or could not be attributed. On `weekday` it also carries the `forge outcomes` summary of the last 8 ISO weeks. A run that dies leaves its record (`run.json`) unfinished: the next run raises an `alert` for it, and for a crash it caught itself, the `alert` is written at once.
+
+`judge` and `setup` are shell commands. `setup` runs in the work copy before the review, with `{clone}` (the clone `forge outcomes` blames in), `{sha}` (the introducing PR's merge commit) and `{repo}`; its output sits beside the work copy, as the review suite's `setup` does. `judge` is the check: `{case}` is the path of a JSON file with the case as the cases file will hold it (it is not there before approval), and `{case_id}` its id. It exits 0 when the review caught the bug and 1 when it missed it, and prints its verdict as a last JSON line with a boolean `caught`; any other exit, or no verdict, is a failed replay. The replay reviews the introducing PR as its merge commit holds it: for a PR merged by rebase GitHub names only the last commit, so only that commit is reviewed. The replay's logs, transcripts and review stay in `<state>/learn/replays/<case>/`, the model calls' in `<state>/learn/calls/<run>/`; forge does not prune them.
+
+Exit status: 0 when the run did its work (waiting for budget is not a failure), 1 when a source was unavailable or a step failed, 2 for a usage or configuration error. `--limit N` works on at most N fixes; the rest wait. forge learn handles merged fixes only, not reverts.
 
 ## Inbox
 

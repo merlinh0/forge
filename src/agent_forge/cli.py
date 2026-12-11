@@ -1,4 +1,4 @@
-"""Command line: `forge init | sync | doctor`."""
+"""Command line: `forge init | sync | doctor | outcomes | learn | inbox`, and the rest (`forge --help`)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,22 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from . import __version__, attribution, bench, checklist, harness, inbox, omp_settings, outcomes, plugins, profile, repo, sync
+from . import (
+    __version__,
+    attribution,
+    bench,
+    checklist,
+    harness,
+    inbox,
+    learn,
+    learn_state,
+    omp_settings,
+    outcomes,
+    plugins,
+    profile,
+    repo,
+    sync,
+)
 from .harness import Homes
 from .profile import Harness, ProfileError
 
@@ -34,6 +49,7 @@ class Context:
     spawn: outcomes.Spawn = outcomes.spawn  # how `forge outcomes` runs gh and git
     sleep: Callable[[float], None] = time.sleep  # between retries of a transient GitHub error
     cwd: Path = field(default_factory=Path.cwd)  # the repository `forge checklist match --base` reads
+    process: bench.Process = bench.run_process  # how `forge learn` runs omp, git and shell commands for the bench
 
     @property
     def homes(self) -> Homes:
@@ -67,6 +83,7 @@ def main(argv: Sequence[str] | None = None, ctx: Context | None = None) -> int:
         omp_settings.SettingsError,
         bench.BenchError,
         inbox.InboxError,
+        learn_state.LearnError,
         outcomes.OutcomesError,
         OSError,
     ) as e:
@@ -188,6 +205,18 @@ def _parser() -> argparse.ArgumentParser:
     outcomes_cmd.add_argument("--format", choices=["md", "json"], default="md", help="markdown tables (default) or JSON")
     outcomes_cmd.set_defaults(handler=cmd_outcomes)
 
+    learn_cmd = commands.add_parser(
+        "learn", help="turn each new merged fix into an eval case, and what reviews keep missing into checklist proposals"
+    )
+    learn_cmd.add_argument("--dry-run", action="store_true", help="say what a run would do: no model call, nothing written")
+    learn_cmd.add_argument(
+        "--since",
+        type=_day,
+        help="first day of the window, YYYY-MM-DD (default: the bookmark minus [learn] overlap_days; the first run needs it)",
+    )
+    learn_cmd.add_argument("--limit", type=_at_least_one, help="work on at most this many fixes in this run")
+    learn_cmd.set_defaults(handler=cmd_learn)
+
     inbox_cmd = commands.add_parser("inbox", help="what forge proposes and reports, and the answers that act on it")
     inbox_sub = inbox_cmd.add_subparsers(dest="inbox_command", required=True)
     inbox_sub.add_parser("list", help="the items in the inbox and where each stands").set_defaults(handler=cmd_inbox_list)
@@ -290,12 +319,27 @@ def cmd_outcomes(args: argparse.Namespace, ctx: Context) -> int:
     return 1 if report.failed else 0  # the report is printed either way: exit 1 says some fixes are unattributed
 
 
+# --- learn ----------------------------------------------------------------------------------------
+
+
+def cmd_learn(args: argparse.Namespace, ctx: Context) -> int:
+    prof = profile.load(ctx.profile_dir(args.profile))
+    now = datetime.now(UTC)
+    host = outcomes.Host(ctx.spawn, ctx.env, ctx.sleep, log=ctx.out)
+    services = learn.production(prof, host, ctx.process, ctx.state_dir, ctx.home, now)
+    return learn.run(prof, ctx.state_dir, services, now, learn.Options(args.dry_run, args.since, args.limit))
+
+
 # --- inbox ----------------------------------------------------------------------------------------
 
 
 def _inbox_handlers(prof: profile.Profile, ctx: Context) -> dict[str, inbox.Handler]:
     """The effect of an answer, by the `source` of the item. Each producer of items registers its own."""
-    return {}
+
+    def clock() -> datetime:
+        return datetime.now(UTC)
+
+    return {learn.SOURCE: learn.handler(prof, ctx.state_dir, ctx.spawn, ctx.env, clock)}
 
 
 def cmd_inbox_list(args: argparse.Namespace, ctx: Context) -> int:

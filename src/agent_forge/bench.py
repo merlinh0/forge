@@ -399,6 +399,11 @@ def _float(value: object) -> float:
     return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0.0
 
 
+def session_cost(sessions: Path) -> float:
+    """USD the transcripts under `sessions` record, subagents and side calls included: one model call, or one whole run."""
+    return _usage(sessions)["cost"]
+
+
 def _usages(sessions: Path) -> Iterator[dict[str, object]]:
     """Usage records: one per assistant message, plus `model_usage` entries for side calls (titles, captions).
 
