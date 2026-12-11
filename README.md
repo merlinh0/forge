@@ -203,7 +203,7 @@ forge checklist match --diff change.diff --format json   # for scripts
 ```
 
 - `--base REF` reads the changes since the branch left `REF` (`git merge-base`): commits, uncommitted edits to tracked files, and untracked files (binary or over 1 MB: their path only).
-- `--diff FILE` reads a git-style unified diff, `-` for stdin. It is read as bytes: a byte that is not UTF-8 is replaced instead of stopping the read, and only a line feed (or CR LF) ends a line, so a lone CR stays inside its line. A line counts only where the format has it (`rename to` and `copy to` in the header after `diff --git`, `@@` right after `+++` or another hunk), so a commit message before the diff, or between the patches of a `git format-patch` mailbox, is ignored whatever it says.
+- `--diff FILE` reads a git-style unified diff, `-` for stdin. It is read as bytes: a byte that is not UTF-8 is replaced instead of stopping the read, and only a line feed (or CR LF) ends a line, so a lone CR stays inside its line. A line counts only where the format has it (`rename to` and `copy to` in the header after `diff --git`, `@@` right after `+++` or another hunk), so a commit message before the diff, or between the patches of a `git format-patch` mailbox, is ignored whatever it says. A name that git quotes (non-ASCII, a quote, a tab) is unquoted, also in the `diff --git` line of a binary, empty or mode-only file; a quoted name that git cannot have written is an error.
 - Without `--repo`, forge reads `owner/name` from the `origin` remote. When it is unknown, items restricted by `repos` are kept and marked as such.
 - A diff with no changed file is an error, so a wrong base or an unreadable diff never looks like "nothing matches".
 

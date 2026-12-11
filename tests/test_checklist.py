@@ -438,6 +438,54 @@ def test_a_message_is_not_read_as_diff_lines_before_a_diff_or_between_the_patche
     assert change.added == ("new", "y")
 
 
+def test_a_quoted_diff_git_line_names_a_file_that_has_no_other_line_to_name_it() -> None:
+    # As git writes them: both names quoted, \" and \\ escaped, UTF-8 as octal; a rename quotes only the name that needs it.
+    quoted = (
+        'diff --git "a/caf\\303\\251/\\303\\274n\\303\\257.png" "b/caf\\303\\251/\\303\\274n\\303\\257.png"\n'
+        "new file mode 100644\n"
+        'Binary files /dev/null and "b/caf\\303\\251/\\303\\274n\\303\\257.png" differ\n'
+        'diff --git "a/say \\"hi\\".txt" "b/say \\"hi\\".txt"\n'
+        "new file mode 100644\n"
+        'diff --git "a/back\\\\slash.txt" "b/back\\\\slash.txt"\n'
+        "old mode 100644\n"
+        "new mode 100755\n"
+        "diff --git a/my file.bin b/my file.bin\n"
+        "new file mode 100644\n"
+        'diff --git a/keep.txt "b/caf\\303\\251.ts"\n'
+        "similarity index 100%\n"
+        "rename from keep.txt\n"
+        'rename to "caf\\303\\251.ts"\n'
+        'diff --git "a/caf\\303\\251.js" b/cafe.js\n'
+        "similarity index 100%\n"
+        'rename from "caf\\303\\251.js"\n'
+        "rename to cafe.js\n"
+        'diff --git "a/caf\\303\\251.css" "b/caf\\303\\251e.css"\n'
+        "similarity index 100%\n"
+        'rename from "caf\\303\\251.css"\n'
+        'rename to "caf\\303\\251e.css"\n'
+        'diff --git "a/caf\\303\\251.bin" "b/caf\\303\\251e.bin"\n'  # as `git diff --no-index` writes two files: no rename line
+        'Binary files "a/caf\\303\\251.bin" and "b/caf\\303\\251e.bin" differ\n'
+    )
+
+    assert checklist.parse_diff(quoted).paths == (
+        *["café/ünï.png", 'say "hi".txt', "back\\slash.txt", "my file.bin"],
+        *["café.ts", "cafe.js", "cafée.css", "cafée.bin"],
+    )
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        pytest.param('diff --git "a/x\\u12" "b/x\\u12"\nnew file mode 100644\n', id="diff-git-line"),
+        pytest.param('--- "a/x\\u1234"\n+++ "b/x\\u1234"\n@@ -1 +1 @@\n-a\n+b\n', id="file-header"),
+        pytest.param('diff --git a/x "b/y"\nrename to "y\\u12"\n', id="rename-to"),
+    ],
+)
+def test_a_quoted_path_git_could_not_have_written_is_an_error_not_a_traceback(diff: str) -> None:
+    with pytest.raises(ChecklistError, match="cannot read the quoted path"):
+        checklist.parse_diff(diff)
+
+
 @pytest.fixture
 def rule(tmp_path: Path) -> Callable[..., Item]:
     def make(item_id: str, paths: list[str] | None = None, diff: list[str] | None = None, repos: list[str] | None = None) -> Item:
@@ -614,6 +662,18 @@ def test_a_mailbox_made_by_git_is_read_for_its_diffs_and_not_its_messages(repo: 
     assert sorted(change.added) == ["export const keep2 = 2;", "export const more = 1;"]
 
 
+def test_a_diff_quoted_by_git_still_names_every_file(repo: Path) -> None:
+    put(repo, "café/ünï.png", b"\x89PNG\0\0bin")  # binary: a header and nothing else
+    put(repo, 'say "hi".txt', b"")  # empty: a header and nothing else
+    put(repo, "tab\there.bin", b"\0bin")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "odd names")
+
+    change = checklist.parse_diff(git(repo, "diff", "HEAD~1", "HEAD"))  # git's default: odd names are quoted
+
+    assert sorted(change.paths) == ["café/ünï.png", 'say "hi".txt', "tab\there.bin"]
+
+
 def test_git_change_with_an_unknown_base_says_what_git_said(repo: Path) -> None:
     with pytest.raises(ChecklistError, match=r"merge-base.*no-such-branch"):
         checklist.git_change("no-such-branch", repo)
@@ -785,6 +845,15 @@ def test_match_base_reads_the_repository_it_runs_in(profile: Path, repo: Path, c
     assert code == 0
     assert text.splitlines()[0] == "2 of 4 checklist items match this change (2 files, 3 added lines, repo acme/shop):"
     assert "[paginate]" in text and "[shop-only]" in text and "[elsewhere]" not in text
+
+
+def test_match_refuses_a_diff_with_a_quoted_path_it_cannot_read(
+    tmp_path: Path, profile: Path, ctx: tuple[Context, list[str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "bad.diff").write_text('diff --git "a/x\\u12" "b/x\\u12"\nnew file mode 100644\n', encoding="utf-8")
+
+    assert run(ctx, "checklist", "match", "--diff", str(tmp_path / "bad.diff"))[0] == 2
+    assert "forge: error: cannot read the quoted path" in capsys.readouterr().err
 
 
 def test_match_refuses_an_empty_change(profile: Path, tmp_path: Path, repo: Path, ctx: tuple[Context, list[str]]) -> None:

@@ -506,6 +506,8 @@ class _Yaml:
 # --- the change ------------------------------------------------------------------------------------
 
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_QUOTED = r'"(?:[^"\\]|\\.)*"'  # a name git quoted: no bare quote inside, a backslash escapes the next character
+_QUOTED_NAMES = re.compile(f"{_QUOTED} ({_QUOTED})")
 
 
 def _lines(text: str) -> list[str]:
@@ -520,12 +522,18 @@ def _path(raw: str, prefixed: bool = True) -> str:
     """A path as a diff line spells it: quoted when odd, `a/` or `b/` in front on ---/+++ lines."""
     raw = raw.split("\t", 1)[0]  # git ends a path that contains spaces with a tab
     if len(raw) > 1 and raw[0] == raw[-1] == '"':  # C-style quoting: \t, \", \303\251 (the UTF-8 bytes, in octal)
-        raw = bytes(raw[1:-1], "utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+        try:
+            raw = bytes(raw[1:-1], "utf-8").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+        except UnicodeError as e:  # git does not write this: the diff was edited by hand, or cut inside a path
+            raise ChecklistError(f"cannot read the quoted path {raw}: {e}") from e
     return raw[2:] if prefixed and raw[:2] in ("a/", "b/") else raw
 
 
 def _header_path(rest: str) -> str | None:
     """The path of `a/X b/X`, which is all a `diff --git` line holds unless the file was renamed or copied."""
+    if rest.startswith('"'):  # git quotes a name with odd characters, each of the two on its own; the second is the file
+        new = _QUOTED_NAMES.fullmatch(rest)  # no match: one name is quoted, the other not: a rename or copy, which names it
+        return _path(new[1]) if new else None
     n = (len(rest) - 5) // 2
     if n > 0 and rest[:2] == "a/" and rest[2 + n : 5 + n] == " b/" and rest[2 : 2 + n] == rest[5 + n :]:
         return rest[2 : 2 + n]
