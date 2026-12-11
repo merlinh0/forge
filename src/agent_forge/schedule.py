@@ -28,6 +28,11 @@ from .profile import WEEKDAYS, Schedule, When
 
 SPAWN_SECONDS = 60.0  # one launchctl call; unmeasured, it answers at once
 JOBS = ("learn", "scout")
+# The variables that move where forge, omp and claude keep their files. launchd starts a job with almost no environment, so
+# a job installed from a shell that had one of these set would work in another directory than the one its log is in (the
+# state directory is `XDG_STATE_HOME`'s) and read another profile or another omp. A plist is readable by every account: only
+# names that hold a location are listed, never one that can hold a credential.
+LOCATIONS = ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "FORGE_PROFILE", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR")
 
 
 class ScheduleError(Exception):
@@ -94,6 +99,8 @@ class Scheduler:
         interval: dict[str, int] = {"Hour": job.when.hour, "Minute": job.when.minute}
         if job.when.weekday is not None:
             interval["Weekday"] = (job.when.weekday + 1) % 7  # launchd: 0 and 7 are Sunday, 1 is Monday
+        environment = {"PATH": self.env.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home)}
+        environment |= {name: self.env[name] for name in LOCATIONS if self.env.get(name)}  # forge reads an empty one as unset
         document = {
             "Label": job.label,
             "ProgramArguments": list(job.argv),
@@ -101,8 +108,8 @@ class Scheduler:
             "StandardOutPath": str(job.log),
             "StandardErrorPath": str(job.log),
             "WorkingDirectory": str(self.home),
-            # launchd gives a job almost no environment: carry what `forge learn` needs to find gh, git and omp
-            "EnvironmentVariables": {"PATH": self.env.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home)},
+            # launchd gives a job almost no environment: carry what the job needs to find gh, git and omp, and its files
+            "EnvironmentVariables": environment,
             "ProcessType": "Background",
             "RunAtLoad": False,
         }

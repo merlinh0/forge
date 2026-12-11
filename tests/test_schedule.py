@@ -5,6 +5,7 @@ from __future__ import annotations
 import plistlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import cast
 
 import pytest
 from conftest import FORGE, FakeHarnesses, write_profile
@@ -64,8 +65,9 @@ class Mac:
         self.state = home / ".local/state/forge"
         write_profile(home / ".config/forge/profile", {"forge.toml": TOML})
 
-    def forge(self, *args: str) -> int:
-        env = {"PATH": "/opt/homebrew/bin:/usr/bin:/bin"}
+    def forge(self, *args: str, env: Mapping[str, str] | None = None) -> int:
+        """Run `forge schedule ...` from a shell whose environment is PATH and `env`."""
+        env = {"PATH": "/opt/homebrew/bin:/usr/bin:/bin", **(env or {})}
         ctx = Context(
             env, self.home, FakeHarnesses().run, FakeHarnesses().has_cli, self.lines.append, FORGE,
             spawn=self.launchd, machine=self.machine,
@@ -104,6 +106,46 @@ def test_install_writes_one_plist_per_job_and_loads_it(mac: Mac, home: Path) -> 
     assert mac.launchd.verbs() == ["bootstrap com.example.forge.learn.plist", "bootstrap com.example.forge.scout.plist"]
     assert "  loaded   com.example.forge.learn: every day at 02:30 Europe/Paris" in mac.lines
     assert "  loaded   com.example.forge.scout: every mon at 03:30 Europe/Paris" in mac.lines
+
+
+def test_the_plist_carries_the_variables_that_move_forges_files_and_never_a_secret(mac: Mac, home: Path) -> None:
+    state = home / "xdg-state"
+    where = {
+        "XDG_STATE_HOME": str(state),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "FORGE_PROFILE": str(home / ".config/forge/profile"),
+        "PI_CODING_AGENT_DIR": str(home / "omp-agent"),
+        "CLAUDE_CONFIG_DIR": str(home / "claude"),
+    }
+    secrets = {
+        "GH_TOKEN": "ghp_secret",
+        "ANTHROPIC_API_KEY": "sk-secret",
+        "OPENAI_API_KEY": "sk-other",
+        "AWS_SECRET_ACCESS_KEY": "aws",
+    }
+    shell = {**where, **secrets, "EDITOR": "vim"}
+
+    assert mac.forge("install", env=shell) == 0
+
+    learn = mac.plist("learn")
+    environment = cast(dict[str, str], learn["EnvironmentVariables"])
+    assert environment == {"PATH": "/opt/homebrew/bin:/usr/bin:/bin", "HOME": str(home), **where}
+    text = (mac.agents / "com.example.forge.learn.plist").read_text(encoding="utf-8")
+    assert not any(value in text for value in secrets.values()) and "EDITOR" not in text  # a plist is world-readable
+    # The job keeps its state where the log is: the variable it will start with and the log's directory are the same place.
+    assert Path(environment["XDG_STATE_HOME"]) / "forge/schedule/learn.log" == Path(str(learn["StandardOutPath"]))
+    assert (state / "forge/schedule/manifest.json").is_file()
+    assert (
+        mac.forge("status", env=shell) == 0
+        and "  plist    " + str(mac.agents / "com.example.forge.learn.plist") + ": up to date" in mac.lines
+    )
+
+
+def test_a_location_variable_that_is_empty_is_not_carried(mac: Mac, home: Path) -> None:
+    assert mac.forge("install", env={"XDG_STATE_HOME": "", "XDG_CONFIG_HOME": "", "FORGE_PROFILE": ""}) == 0
+
+    assert mac.plist("learn")["EnvironmentVariables"] == {"PATH": "/opt/homebrew/bin:/usr/bin:/bin", "HOME": str(home)}
+    assert (home / ".local/state/forge/schedule/learn.log").parent.is_dir()  # forge reads an empty variable as unset too
 
 
 def test_installing_again_changes_nothing(mac: Mac) -> None:
