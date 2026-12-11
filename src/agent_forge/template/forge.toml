@@ -28,6 +28,14 @@ version = 1
 # "task.enableEffort" = true                                    # the main agent picks each subagent's effort
 # "task.agentMcp" = { scout = "none", sonic = "none", task = "none", reviewer = "none" }   # no MCP schemas in subagents
 
+# omp guard extensions: "off" (the default), "observe" (log only; `forge guards report` counts it) or "enforce" (block).
+# verification: a commit with no tests, lint, type-check, checklist or review in its session.
+# protected: a write to a rule file, CI config or lint/test config (the brief opts in with FORGE_ALLOW_RULE_EDITS=1).
+#
+# [guards]
+# verification = "observe"
+# protected = "observe"
+
 # Top-level keys forge owns in ~/.claude/settings.json; other keys are left alone.
 [claude.settings]
 attribution = { commit = "", pr = "", sessionUrl = false }

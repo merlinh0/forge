@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "maxBlocksPerSession": 2,
+  "optOut": "\\bVerification:\\s*none\\s*\\(\\s*([^)\\n]*[^)\\s])\\s*\\)",
+  "evalCommit": "\\.commit\\(\\s*[^)\\s]",
+  "skills": {
+    "review": ["review"],
+    "verify": ["verify"]
+  },
+  "runner": "(?:(?:uv|poetry|pipenv|pdm|rye|hatch)\\s+run\\s+(?:-\\S+\\s+)*|(?:npx|bunx|pnpm\\s+exec|pnpm\\s+dlx|yarn\\s+dlx|python3?\\s+-m)\\s+(?:-\\S+\\s+)*)?(?:\\S*/)?",
+  "commands": {
+    "checklist": [
+      "(?:forge|agent_forge)\\s+(?:--profile\\s+\\S+\\s+)?checklist\\s+match(?:\\s|$)"
+    ],
+    "test": [
+      "(?:py\\.?test|nose2?|tox|nox|vitest|jest|mocha|ava|phpunit|rspec|ctest|unittest)(?:\\s|$)",
+      "(?:node|deno)\\s+(?:--test|test)(?:\\s|$)",
+      "bun\\s+test(?:\\s|$)",
+      "(?:playwright\\s+test|cypress\\s+run)(?:\\s|$)",
+      "cargo\\s+(?:nextest\\s+run|nextest|test)(?:\\s|$)",
+      "(?:go|dotnet|swift)\\s+test(?:\\s|$)",
+      "(?:mvn|mvnw|gradle|gradlew)\\s+(?:\\S+\\s+)*?test(?:\\s|$)",
+      "(?:make|just|task)\\s+(?:\\S+\\s+)*?(?:test|tests|check)(?:\\s|$)",
+      "(?:npm|pnpm|yarn|bun)\\s+(?:\\S+\\s+)*?(?:test|tests|test:\\S+)(?:\\s|$)"
+    ],
+    "lint": [
+      "ruff\\s+(?:check|format)(?:\\s|$)",
+      "(?:flake8|pylint|eslint|stylelint|oxlint|rubocop|shellcheck|golangci-lint|hadolint|markdownlint|actionlint|tflint)(?:\\s|$)",
+      "biome\\s+(?:check|lint|ci|format)(?:\\s|$)",
+      "prettier\\s+(?:\\S+\\s+)*?--check(?:\\s|$)",
+      "cargo\\s+(?:clippy|fmt)(?:\\s|$)",
+      "next\\s+lint(?:\\s|$)",
+      "(?:npm|pnpm|yarn|bun)\\s+(?:\\S+\\s+)*?(?:lint|lint:\\S+|format:check)(?:\\s|$)",
+      "(?:make|just|task)\\s+(?:\\S+\\s+)*?lint(?:\\s|$)"
+    ],
+    "typecheck": [
+      "(?:tsc|vue-tsc|pyright|basedpyright|mypy|pyre|svelte-check)(?:\\s|$)",
+      "(?:ty|astro)\\s+check(?:\\s|$)",
+      "cargo\\s+check(?:\\s|$)",
+      "go\\s+vet(?:\\s|$)",
+      "(?:npm|pnpm|yarn|bun)\\s+(?:\\S+\\s+)*?(?:typecheck|type-check|check-types|tsc)(?:\\s|$)",
+      "(?:make|just|task)\\s+(?:\\S+\\s+)*?(?:typecheck|types)(?:\\s|$)"
+    ]
+  }
+}

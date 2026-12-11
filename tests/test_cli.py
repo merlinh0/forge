@@ -130,3 +130,35 @@ def test_sync_sets_omp_settings_and_counts_their_conflicts(
     out.clear()
     assert main(["doctor"], context) == 0
     assert "  omp config  task.eager, modelRoles" in out
+
+
+def test_sync_installs_the_guard_modes_and_doctor_shows_them(home: Path, ctx: tuple[Context, list[str]]) -> None:
+    context, out = ctx
+    main(["init"], context)
+    toml = home / ".config/forge/profile/forge.toml"
+    toml.write_text(toml.read_text() + '\n[guards]\nverification = "observe"\nprotected = "observe"\n')
+
+    assert main(["sync"], context) == 0
+
+    installed = home / ".omp/agent/extensions"
+    assert json.loads((installed / "forge-guards.json").read_text()) == {
+        "version": 1,
+        "verification": "observe",
+        "protected": "observe",
+        "profile": str((home / ".config/forge/profile").resolve()),
+        "agentDir": str(home / ".omp/agent"),
+    }
+    for name in ("forge-verification.ts", "forge-protected.ts", "forge-lib/guards.ts", "forge-lib/shell.ts"):
+        assert (installed / name).is_file(), name
+    out.clear()
+    assert main(["doctor"], context) == 0
+    assert "  guards      verification=observe protected=observe" in out
+
+    # A mode changed in the profile is drift until the next sync writes it to the extensions.
+    toml.write_text(toml.read_text().replace('protected = "observe"', 'protected = "enforce"'))
+    out.clear()
+    assert main(["doctor"], context) == 1
+    assert "  guards      verification=observe protected=enforce" in out
+    assert main(["sync"], context) == 0
+    assert json.loads((installed / "forge-guards.json").read_text())["protected"] == "enforce"
+    assert main(["doctor"], context) == 0

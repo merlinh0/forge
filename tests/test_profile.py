@@ -70,6 +70,10 @@ def test_blank_context_counts_as_absent(tmp_path: Path) -> None:
         ('version = 1\n[outcomes]\naccounts = ["me"]\nclones = "~/x"\n', "clones must be a list of non-empty strings"),
         ('version = 1\n[outcomes]\naccounts = ["me"]\nretries = 3\n', "unknown key.s. retries"),
         ("version = 1\noutcomes = 3\n", "expected a table"),
+        ('version = 1\n[guards]\nverification = "strict"\n', "verification must be one of off, observe, enforce, got 'strict'"),
+        ("version = 1\n[guards]\nprotected = true\n", "protected must be one of off, observe, enforce, got True"),
+        ('version = 1\n[guards]\nmode = "observe"\n', "unknown key.s. mode"),
+        ("version = 1\nguards = 3\n", "expected a table"),
         ("version = \n", "forge.toml"),
     ],
 )
@@ -214,3 +218,16 @@ def test_loads_the_schedule_table(tmp_path: Path) -> None:
 def test_a_schedule_table_with_a_wrong_value_names_the_key(tmp_path: Path, body: str, message: str) -> None:
     with pytest.raises(ProfileError, match=message):
         load(write_profile(tmp_path, {"forge.toml": f"version = 1\n[schedule]\n{body}"}))
+
+
+def test_loads_the_guards_table(tmp_path: Path) -> None:
+    toml = 'version = 1\n[guards]\nverification = "observe"\nprotected = "enforce"\n'
+    guards = load(write_profile(tmp_path, {"forge.toml": toml})).guards
+    assert (guards.verification, guards.protected) == ("observe", "enforce")
+
+
+def test_guards_are_off_unless_the_profile_turns_them_on(tmp_path: Path) -> None:
+    bare = load(write_profile(tmp_path / "bare", {})).guards
+    half = load(write_profile(tmp_path / "half", {"forge.toml": 'version = 1\n[guards]\nprotected = "observe"\n'})).guards
+    assert (bare.verification, bare.protected) == ("off", "off")
+    assert (half.verification, half.protected) == ("off", "observe")

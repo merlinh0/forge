@@ -30,9 +30,8 @@ export default function forgeAttribution(pi: Api): void {
   });
 }
 
-/** Why the command must not run, or null when it carries no AI attribution. */
-export function violation(command: string, cwd: string): string | null {
-  if (!COMMANDS.some(re => re.test(command))) return null;
+/** The command itself, and the text of each message file it passes (-F, --file, --body-file). */
+export function messageTexts(command: string, cwd: string): string[] {
   const texts = [command];
   for (const match of command.matchAll(MESSAGE_FILE)) {
     const file = resolve(cwd, match[1].replace(/^["']|["']$/g, ""));
@@ -42,7 +41,13 @@ export function violation(command: string, cwd: string): string | null {
       // Not a readable file (stdin "-", a missing path): the command itself was still checked.
     }
   }
-  for (const line of texts.flatMap(text => text.split(LINE_BREAK))) {
+  return texts;
+}
+
+/** Why the command must not run, or null when it carries no AI attribution. */
+export function violation(command: string, cwd: string): string | null {
+  if (!COMMANDS.some(re => re.test(command))) return null;
+  for (const line of messageTexts(command, cwd).flatMap(text => text.split(LINE_BREAK))) {
     if (ATTRIBUTION.some(re => re.test(line))) {
       return (
         `Blocked by forge: this commit or pull request carries AI attribution ("${line.replace(/^["'\s]+|["'\s]+$/g, "").slice(0, 120)}"). ` +

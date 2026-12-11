@@ -7,11 +7,14 @@ forge also ships a built-in layer (`core/`), installed for every profile:
   core/skills/<name>/**   → both harnesses' skills/<name>/ (a profile skill of the same name replaces it)
   core/omp/**             → omp's agent directory (e.g. extensions/)
   core/claude/**          → Claude Code's configuration directory
+
+The guard extensions read `extensions/forge-guards.json`, which is generated from the profile's `[guards]`.
 """
 
 from __future__ import annotations
 
 import importlib.resources
+import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
@@ -58,6 +61,16 @@ def _core(profile: Profile, homes: Homes, forge_command: str) -> list[Item]:
         "hooks": [{"type": "command", "command": f"{forge_command} hook claude-pre-tool-use", "timeout": 10}],
     }
     items.append(JsonEntry(homes.claude / "settings.json", ("hooks", "PreToolUse"), attribution_hook))
+    # The omp guard extensions (forge-verification.ts, forge-protected.ts) take their mode and the paths they
+    # protect from here: the profile holds the rule files, the agent directory the installed copies.
+    guards = {
+        "version": 1,
+        "verification": profile.guards.verification,
+        "protected": profile.guards.protected,
+        "profile": str(profile.root),
+        "agentDir": str(homes.omp),
+    }
+    items.append(File(homes.omp / "extensions/forge-guards.json", json.dumps(guards, indent=2) + "\n"))
     return items
 
 

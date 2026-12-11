@@ -1,4 +1,4 @@
-"""Command line: `forge init | sync | doctor | outcomes | learn | inbox | schedule`, and the rest (`forge --help`)."""
+"""Command line: `forge init | sync | doctor | outcomes | learn | scout | inbox | schedule | guards`, and more."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from . import (
     attribution,
     bench,
     checklist,
+    guards,
     harness,
     inbox,
     learn,
@@ -264,6 +265,16 @@ def _parser() -> argparse.ArgumentParser:
     heldout = scout_sub.add_parser("heldout", help=argparse.SUPPRESS)  # started by an approval, see `forge inbox apply`
     heldout.add_argument("id")
     heldout.set_defaults(handler=cmd_scout_heldout)
+
+    guards_cmd = commands.add_parser("guards", help="what the omp guard extensions logged ([guards] in forge.toml)")
+    guards_sub = guards_cmd.add_subparsers(dest="guards_command", required=True)
+    guards_report = guards_sub.add_parser(
+        "report", help="commits with and without verification evidence, and writes to protected files, per mode"
+    )
+    guards_report.add_argument(
+        "--since", type=_day, help="first day, YYYY-MM-DD, in the [outcomes] timezone, else UTC (default: everything logged)"
+    )
+    guards_report.set_defaults(handler=cmd_guards_report)
     return parser
 
 
@@ -455,6 +466,19 @@ def cmd_inbox_apply(args: argparse.Namespace, ctx: Context) -> int:
     return 0 if result.ok else 1
 
 
+# --- guards ---------------------------------------------------------------------------------------
+
+
+def cmd_guards_report(args: argparse.Namespace, ctx: Context) -> int:
+    prof = profile.load(ctx.profile_dir(args.profile))
+    zone = prof.outcomes.timezone if prof.outcomes else UTC  # the zone `forge outcomes` reads days in
+    since = datetime.combine(args.since, datetime.min.time(), zone) if args.since else None
+    report = guards.collect(ctx.state_dir, since)
+    for line in guards.as_markdown(report, prof.guards, ctx.show):
+        ctx.out(line)
+    return 0 if report.sound else 1  # the report is printed either way: exit 1 says a guard crashed or a line was unreadable
+
+
 # --- init -----------------------------------------------------------------------------------------
 
 
@@ -569,6 +593,7 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> int:
     ctx.out(f"  skills      {', '.join(s.name for s in prof.skills) or 'none'}")
     ctx.out(f"  omp rules   {', '.join(r.stem for r in prof.omp_rules) or 'none'}")
     ctx.out(f"  omp config  {', '.join(prof.omp_settings) or 'none'}")
+    ctx.out(f"  guards      verification={prof.guards.verification} protected={prof.guards.protected}")
     ok &= _print_checklist(prof.root, ctx)
     for status in profile.STATUSES:
         ids = [p.id for p in prof.plugins if p.status == status]

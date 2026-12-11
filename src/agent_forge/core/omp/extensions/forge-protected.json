@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "notes": [
+    "A class matches a path when one of its globs does. `under` roots the globs in a directory from forge-guards.json (profile, agentDir); without it they match the whole resolved path, symlinks followed. The first class that matches names the path, so list the narrow classes first.",
+    "Matching ignores case: a file system that ignores it writes CLAUDE.md through claude.md.",
+    "pyproject.toml is not listed. `[tool.ruff]` is a table inside it, a write cannot be told apart per table, and dependencies change in the same file all the time. Protecting the whole file would block them; so it is excluded.",
+    "Bash is read by forge-lib/shell.ts: a redirection (>, >>, &>, tee), `sed -i` and `perl -i`, mv, rm, cp, ln, touch, truncate, dd of= and a few more. This is best effort: a write made by a script, an interpreter, an eval cell or a command it does not read is not seen."
+  ],
+  "tools": ["edit", "write", "ast_edit", "apply_patch"],
+  "classes": [
+    {
+      "class": "checklist",
+      "description": "the review checklist",
+      "under": "profile",
+      "globs": ["checklist.yml"]
+    },
+    {
+      "class": "bench",
+      "description": "the bench suites and their tasks, which measure every change to the setup",
+      "under": "profile",
+      "globs": ["bench/**"]
+    },
+    {
+      "class": "profile",
+      "description": "the forge profile: rules, context, skills, plugins, settings",
+      "under": "profile",
+      "globs": ["**"]
+    },
+    {
+      "class": "omp-agent",
+      "description": "what forge installs into omp: rules, skills and the guard extensions themselves",
+      "under": "agentDir",
+      "globs": ["RULES.md", "rules/**", "skills/**", "extensions/forge-*", "extensions/forge-*/**"]
+    },
+    {
+      "class": "instructions",
+      "description": "instruction and rule files that agents read: CLAUDE.md, AGENTS.md, .claude, .cursor/rules, .omp rules",
+      "globs": [
+        "**/CLAUDE.md",
+        "**/AGENTS.md",
+        "**/.claude/**",
+        "**/.cursor/rules/**",
+        "**/.omp/AGENTS.md",
+        "**/.omp/RULES.md",
+        "**/.omp/rules/**"
+      ]
+    },
+    {
+      "class": "ci",
+      "description": "CI workflows, which run the checks",
+      "globs": ["**/.github/workflows/**"]
+    },
+    {
+      "class": "lint-test-config",
+      "description": "lint, type-check and test configuration",
+      "globs": [
+        "**/eslint.config.*",
+        "**/.eslintrc*",
+        "**/ruff.toml",
+        "**/.ruff.toml",
+        "**/jest.config.*",
+        "**/vitest.config.*",
+        "**/tsconfig*.json",
+        "**/conftest.py"
+      ]
+    },
+    {
+      "class": "checklist",
+      "description": "the review checklist",
+      "globs": ["**/checklist.yml"]
+    }
+  ],
+  "bash": {
+    "every": ["rm", "unlink", "rmdir", "mv", "tee", "touch", "truncate", "shred", "sponge", "sd", "dd", "git rm", "git mv"],
+    "last": ["cp", "install", "ln", "rsync"],
+    "inPlace": ["sed", "gsed", "perl", "ruby"]
+  }
+}

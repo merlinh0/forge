@@ -32,7 +32,7 @@ forge doctor --repo .       # what each harness loads in this repository
 
 ```
 ~/.config/forge/profile/        (or $FORGE_PROFILE, or --profile)
-  forge.toml                    plugins, owned Claude settings and owned omp settings
+  forge.toml                    plugins, owned Claude settings, owned omp settings and guard modes
   context.md                    long background
   rules.md                      short hard rules, placed before the background
   checklist.yml                 review rules with triggers, read by `forge checklist match` (not installed anywhere)
@@ -54,6 +54,7 @@ Where each part goes:
 | `[[plugin]]` | `omp plugin install` | `claude plugin install` |
 | `[claude.settings]` | | top-level keys of `settings.json` |
 | `[omp.settings]` | settings in `config.yml`, through `omp config` | |
+| `[guards]` | `extensions/forge-guards.json` (generated: the modes, read by the guard extensions) | |
 
 ### omp settings
 
@@ -92,6 +93,8 @@ Every profile also gets forge's own layer. A profile skill with the same name re
 
   A profile rule with the same name replaces a built-in rule.
 - **No AI attribution.** A `git commit` or `gh pr create|edit` whose message carries `Co-authored-by: <an AI>` or a "Generated with …" footer is refused, and the agent retries without it. omp enforces this with the `forge-attribution` extension, Claude Code with a `PreToolUse` hook (`forge hook claude-pre-tool-use`). The two share one pattern file and one set of test cases. Message files passed with `-F`, `--file` or `--body-file` are checked too. Commits made outside a shell command, such as omp's own commit tool, are not covered.
+- **Verification stamp for omp (opt-in).** The `forge-verification` extension logs, for each commit, whether the agent verified its change first (ran tests, lint or type-check, ran `forge checklist match`, read the review or verify skill). In `enforce` mode it refuses a commit with no verification at all. See [Guards](#guards).
+- **Protected checks for omp (opt-in).** The `forge-protected` extension watches writes to the files that judge a change: your profile, what forge installs, `CLAUDE.md`, `AGENTS.md`, `.claude/**`, CI workflows, lint and test config. It logs them in `observe` mode and blocks them in `enforce` mode unless the brief opts in. See [Guards](#guards).
 
 ## Safety
 
@@ -117,6 +120,7 @@ forge only changes what it owns.
 | `forge learn [--dry-run] [--since DAY] [--limit N]` | Turns each new merged fix into an eval case, and what reviews keep missing into checklist proposals; nightly, through the inbox (below). |
 | `forge schedule install \| remove \| status` | Runs `forge learn` and `forge scout` as launchd jobs at the times of `[schedule]` (below). |
 | `forge inbox list \| apply ID` | The items forge proposes or reports (`forge learn`, `forge scout`), and the effect of the answer to one (below). |
+| `forge guards report [--since DAY]` | Counts what the guard extensions logged, per mode: commits with and without verification evidence per repository, and writes to protected files per class (below). |
 
 ## Bench
 
@@ -206,6 +210,60 @@ A fix is attributed with the method of the review eval: `git blame` at the fix's
 A fix that could not be attributed is a gap, never a zero: the report lists its repository with the reason and the exit code is 1; the report is still printed. Any other failure stops the run with GitHub's status and body, after a transient error (a 5xx, a timeout, a rate limit) was retried three times.
 
 forge reuses a clone from `clones` when its `origin` is the repository, and otherwise keeps a bare clone in `~/.local/state/forge/outcomes/repos/`. A shallow clone is never blamed in: git blames every line older than its boundary on the boundary commit. forge passes over it, takes the next clone listed or its own full clone, and says which in the report's notes (`## Notes`, or `notes` in JSON). It fetches a clone only when a fix's commit is missing, as the account that merged there; if the fetch fails, only the fixes whose commit is still missing are `commit-missing`, and the others are blamed. The search is cut into half-month queries so that none reaches GitHub's 1000-result cap, and the run fails if one would.
+
+## Guards
+
+Two omp extensions watch the two places where an agent can weaken its own work: committing without checking, and editing the files that judge the change. Each has a mode in `forge.toml`:
+
+```toml
+[guards]
+verification = "observe"   # off (the default), observe or enforce
+protected = "observe"
+```
+
+| Mode | What the extension does |
+|---|---|
+| `off` | Nothing. |
+| `observe` | Never blocks. Appends a line to a log in `~/.local/state/forge/` for each commit or protected write. `protected` also tells the agent, once per file and session, that the file is a protected check. |
+| `enforce` | Blocks the call, with a reason that tells the agent what to do. |
+
+`forge sync` writes the modes, the profile's path and omp's agent directory to `~/.omp/agent/extensions/forge-guards.json`; a session started after it uses them. An extension that cannot read that file fails to load, and omp says so: it never falls back to a mode nobody chose. `forge doctor` shows the configured modes, and drift when they differ from the installed file.
+
+`forge guards report [--since DAY]` counts what the logs hold, so you can decide when to enforce: per mode, the commits with and without verification evidence per repository, and the writes to protected files per class with the most-written paths. `--since` is the first day of the window, read in the `[outcomes]` timezone (UTC without one); the window runs to now. A log that does not exist is reported as such ("no commit was logged"), never as a clean zero. A log line it cannot read, or a guard that crashed and logged why, is listed and makes the exit code 1; the report is still printed. The profile must load: the report shows the modes it configures.
+
+A guard never lets its own bug block your work: an error inside it is logged (`{at, mode, phase, error}`, counted by the report), and the tool call goes on. A log that cannot be written is reported to omp's log and the call goes on too.
+
+The guards stop a slip, not an agent set on avoiding them: it can still write a file through a script, or switch an extension off with `omp config`. They run only in omp, not in Claude Code.
+
+### Verification stamp
+
+`forge-verification` keeps, per agent session, the evidence that the agent verified its change, and writes one line to `verification.jsonl` for each commit: `{at, cwd, repo, session, evidence, mode, outcome, sha, via}`.
+
+- **Evidence** is any of: `review` or `verify`, the skill of that name read (`skill://review`, or its `SKILL.md`); `checklist`, `forge checklist match` run; and `test`, `lint` or `typecheck`, a command that succeeded (pytest, jest, vitest, `node --test`, `npm|pnpm|yarn|bun test`, `cargo test`, `go test`, `make test`, ruff, eslint, biome, tsc, pyright, mypy and more). A run that failed counts for nothing. The skills and the commands are data in `forge-verification.json`. A check chained with `&&` before the commit counts too (`pytest && git commit -m x`): the commit only runs if it passed.
+- **A commit** is a `git commit` in a bash command (also `git -C dir commit`, after `cd dir &&`, inside `bash -c`; not `--dry-run` or `--help`), or a call of the eval `commit` helper (`d.commit(...)`). omp's own instructions steer agents to that helper, and a guard that read only bash would miss those commits.
+- `outcome` is `committed` when HEAD moved during the call, `not-committed` when it did not (a refused hook, nothing to commit), and `unknown` when forge cannot tell (not a repository, or the command went to the background). `sha` is HEAD after a commit. `repo` is the `owner/name` of `origin`, `null` when there is none. `via` is `bash` or `eval`.
+- **`enforce`** blocks a commit with no evidence. A commit goes through when its message says `Verification: none (<reason>)` (in `-m`, a heredoc or a `-F` file; an empty reason does not count), and after 2 blocks in a session so that an agent never gets stuck. That 2 is `maxBlocksPerSession` in `forge-verification.json`: it is a design choice, not a measurement. The log line says why a commit went through (`allowedBy`: `opt-out` or `block-limit`).
+
+Evidence is per agent session: a test run by a subagent does not count for the agent that commits, and an edit after the test run does not take the evidence back. A commit made by a script or by `omp commit` is not seen, and one made from a directory the command line changes in a way forge does not read (a variable, `pushd`, a subshell that ends before the commit) is missed or recorded under the wrong directory.
+
+### Protected checks
+
+`forge-protected` guards these files, by class (`forge-protected.json`, data, first match names the class):
+
+| Class | Files |
+|---|---|
+| `checklist`, `bench`, `profile` | the profile's `checklist.yml`, its `bench/**`, and the rest of the profile (any other `checklist.yml` is `checklist` too) |
+| `omp-agent` | what forge installs into omp: `RULES.md`, `rules/**`, `skills/**`, `extensions/forge-*` |
+| `instructions` | `CLAUDE.md`, `AGENTS.md`, `.claude/**`, `.cursor/rules/**`, `.omp/AGENTS.md`, `.omp/RULES.md`, `.omp/rules/**` |
+| `ci` | `.github/workflows/**` |
+| `lint-test-config` | `eslint.config.*`, `.eslintrc*`, `ruff.toml`, `jest.config.*`, `vitest.config.*`, `tsconfig*.json`, `conftest.py` |
+
+`pyproject.toml` is **not** protected. `[tool.ruff]` is a table inside it, and a write cannot be told apart per table; dependencies change in the same file all the time. Protecting the file would block those changes, so the whole file is excluded.
+
+- A write is seen in the `edit` (every mode, `MV` and `REM` included), `write`, `ast_edit` and `apply_patch` tools. In bash it is **best effort**: a redirection (`>`, `>>`, `&>`), `tee`, `sed -i` and `perl -i`, `mv`, `rm`, `cp`, `ln`, `touch`, `truncate`, `dd of=`, `git rm` and `git mv`. A file written by a script, an interpreter or an eval cell is not seen.
+- Paths are resolved before they are matched: `..`, symlinks (a link to a rule file is the rule file) and files that do not exist yet. Names are matched without regard to case.
+- **`observe`** writes `{at, mode, session, cwd, tool, path, class, decision, written}` per path to `protected.jsonl` (`written` is what the tool reported), and tells the agent, once per file and session, that the file is a protected check and to say in its reply that it changed it and why.
+- **`enforce`** blocks the write unless omp was started with `FORGE_ALLOW_RULE_EDITS=1` (exactly that value: the brief opts in); the reason tells the agent to ask for it. The variable is read once, when omp starts, so a command the agent runs cannot opt itself in by exporting it.
 
 ## Review checklist
 
@@ -318,7 +376,7 @@ uv sync --group dev
 uv run ruff check src tests && uv run ruff format --check src tests
 uv run pyright
 uv run pytest -q
-node --test tests/ts/*.test.ts      # the omp extension (Node 22+, built-ins only)
+node --test tests/ts/*.test.ts      # the omp extensions (Node 22+, built-ins only)
 ```
 
 There are no runtime dependencies. The tests are hermetic: every home, state and profile directory is injected.

@@ -27,8 +27,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 Harness = Literal["omp", "claude"]
 Status = Literal["trial", "adopted", "retired"]
+GuardMode = Literal["off", "observe", "enforce"]
 HARNESSES: tuple[Harness, ...] = get_args(Harness)
 STATUSES: tuple[Status, ...] = get_args(Status)
+GUARD_MODES: tuple[GuardMode, ...] = get_args(GuardMode)
 PROFILE_FILE = "forge.toml"
 SCHEMA_VERSION = 1
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")  # a GitHub login: it ends up inside a search query
@@ -123,6 +125,14 @@ class Scout:
 
 
 @dataclass(frozen=True)
+class Guards:
+    """`[guards]`: how forge's omp guard extensions behave. `observe` only logs; `enforce` also blocks."""
+
+    verification: GuardMode = "off"  # a commit with no verification evidence in the session
+    protected: GuardMode = "off"  # a write to a rule file, CI config or lint/test config
+
+
+@dataclass(frozen=True)
 class Profile:
     root: Path
     context: str | None
@@ -136,8 +146,8 @@ class Profile:
     outcomes: Outcomes | None = None
     learn: Learn | None = None
     schedule: Schedule | None = None
-
     scout: Scout | None = None
+    guards: Guards = Guards()
 
 
 def load(root: Path) -> Profile:
@@ -150,7 +160,7 @@ def load(root: Path) -> Profile:
     except tomllib.TOMLDecodeError as e:
         raise ProfileError(f"{manifest}: {e}") from e
 
-    _only_keys(data, {"version", "plugin", "claude", "omp", "outcomes", "learn", "schedule", "scout"}, str(manifest))
+    _only_keys(data, {"version", "plugin", "claude", "omp", "outcomes", "learn", "schedule", "scout", "guards"}, str(manifest))
     if data.get("version") != SCHEMA_VERSION:
         raise ProfileError(f"{manifest}: version must be {SCHEMA_VERSION}, got {data.get('version')!r}")
     claude = _table(data.get("claude", {}), f"{manifest} [claude]")
@@ -171,6 +181,8 @@ def load(root: Path) -> Profile:
     )
 
     scout = _scout(_table(data["scout"], f"{manifest} [scout]"), f"{manifest} [scout]") if "scout" in data else None
+
+    guards = _guards(_table(data.get("guards", {}), f"{manifest} [guards]"), f"{manifest} [guards]")
 
     entries = data.get("plugin", [])
     if not isinstance(entries, list):
@@ -196,6 +208,7 @@ def load(root: Path) -> Profile:
         learn=learn,
         schedule=schedule,
         scout=scout,
+        guards=guards,
     )
 
 
@@ -208,6 +221,14 @@ def _omp_settings(settings: dict[str, object], where: str) -> dict[str, object]:
         except TypeError as e:
             raise ProfileError(f"{where}: {key} must be a string, number, boolean, array or table") from e
     return settings
+
+
+def _guards(table: dict[str, object], where: str) -> Guards:
+    _only_keys(table, {"verification", "protected"}, where)
+    return Guards(
+        verification=_one_of(table.get("verification", "off"), GUARD_MODES, f"{where}: verification"),
+        protected=_one_of(table.get("protected", "off"), GUARD_MODES, f"{where}: protected"),
+    )
 
 
 def _plugin(entry: dict[str, object], where: str) -> Plugin:
