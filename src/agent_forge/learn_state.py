@@ -90,12 +90,13 @@ def _flock(f: IO[str], wait: bool) -> bool:
 
 
 @contextmanager
-def locked(directory: Path) -> Generator[None]:
-    """One run at a time: a second `forge learn` fails at once instead of waiting behind a long run."""
+def locked(directory: Path, who: str = "forge learn", error: type[Exception] = LearnError) -> Generator[None]:
+    """One run at a time: a second run fails at once, raising `error`, instead of waiting behind a long one. `forge scout`
+    takes the same lock in its own directory."""
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "lock").open("a") as f:
         if not _flock(f, wait=False):
-            raise LearnError(f"another forge learn run holds {directory / 'lock'}")
+            raise error(f"another {who} run holds {directory / 'lock'}")
         yield  # the lock goes with the file descriptor: a crashed run never leaves it behind
 
 

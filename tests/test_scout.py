@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from conftest import write_profile
 
-from agent_forge import bench, inbox, profile, scout
+from agent_forge import bench, inbox, learn_state, profile, scout
 from agent_forge.cli import main
 from agent_forge.plugins import PluginError
 
@@ -304,6 +304,24 @@ def test_a_model_omp_could_not_start_is_tried_again_by_the_next_run(world: World
     assert world.omp_models[len(first) :] == ["anthropic/new:medium"] * 2  # the baseline is reused, the candidate runs again
     assert world.seen() == {"anthropic/base", "anthropic/new"}  # judged this time
     assert [i["title"] for i in world.items("model-role")] == ["balanced: anthropic/base:medium → anthropic/new:medium"]
+
+
+def test_a_second_run_stops_at_the_lock_before_it_runs_or_writes_anything(world: World) -> None:
+    seed(world, "anthropic/base")
+    world.solves = {"anthropic/base:medium": 1, "anthropic/new:medium": 1}
+
+    with learn_state.locked(world.state / "scout"):  # another `forge scout`: a manual run beside the weekly one
+        with pytest.raises(scout.ScoutError, match="another forge scout run holds"):
+            world.go()
+        assert world.go(dry_run=True) == 0  # a dry run writes nothing, so it has no reason to wait for anyone
+
+    assert world.omp_models == [] and world.report_calls == []  # two runs would each pay for the baseline and the candidate
+    assert world.seen() == {"anthropic/base"} and world.items("report") == []
+    [alert] = world.items("alert")  # the weekly job's own log is read by nobody
+    assert "another forge scout run holds" in str(alert["title"])
+
+    assert world.go() == 0  # the lock went with the other run's file descriptor
+    assert world.omp_models != []
 
 
 def test_a_failing_report_command_is_visible_and_the_model_stays_unseen(world: World) -> None:

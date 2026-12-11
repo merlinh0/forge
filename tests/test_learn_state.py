@@ -162,6 +162,15 @@ def test_only_one_run_holds_the_lock_and_a_crash_leaves_none_behind(tmp_path: Pa
         pass
 
 
+def test_the_lock_names_who_holds_it_and_raises_the_error_it_is_given(tmp_path: Path) -> None:
+    with (
+        learn_state.locked(tmp_path),
+        pytest.raises(RuntimeError, match=r"another forge scout run holds .*/lock"),
+        learn_state.locked(tmp_path, "forge scout", RuntimeError),
+    ):
+        raise AssertionError("two runs at once")
+
+
 def test_replace_text_keeps_the_mode_of_the_file_it_replaces(tmp_path: Path) -> None:
     path = tmp_path / "cases.json"
     path.write_text("[]\n", encoding="utf-8")

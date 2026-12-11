@@ -2,7 +2,8 @@
 
 omp's own `omp models --json` is the catalog: it lists only models omp can call (a provider that is not disabled and
 is keyless or has credentials). A model is a candidate while it is not in the `seen` list (the state dir's
-`scout/seen.json`). The first run only records the catalog as seen: nothing is old enough to call new.
+`scout/seen.json`). The first run only records the catalog as seen: nothing is old enough to call new. A run holds
+`scout/lock` from start to end, so two runs never overlap; a dry run does not take it.
 
 Each candidate (at most `max_models`) and, when it has no complete results yet, the role's current model run the
 tune suite's arm through `forge bench`, inside `max_cost` USD for the whole run. A report command (the review
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import cast
 
 from . import bench, inbox, omp_settings
+from .learn_state import locked
 from .plugins import PluginError, Runner
 from .profile import Profile, ProfileError, Scout
 
@@ -264,7 +266,11 @@ def run(ctx: Context, profile: Profile, dry_run: bool) -> int:
     if cfg is None:
         raise ProfileError(f"{profile.root / 'forge.toml'}: no [scout] table; see README, 'Model scout'")
     try:
-        return _run(ctx, cfg, dry_run)
+        if dry_run:  # it writes nothing and calls nothing, so it has no reason to wait for a run
+            return _run(ctx, cfg, dry_run)
+        # One run at a time: two would each pay for the baseline and the candidates, and each write its own seen list.
+        with locked(_scout_dir(ctx.state_dir), "forge scout", ScoutError):
+            return _run(ctx, cfg, dry_run)
     except (ScoutError, bench.BenchError, PluginError, omp_settings.SettingsError, ProfileError, inbox.InboxError, OSError) as e:
         if not dry_run:
             now = ctx.now()
