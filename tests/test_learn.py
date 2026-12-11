@@ -12,6 +12,7 @@ from learn_world import (
     LABEL,
     NOW,
     RULE,
+    ScriptedOmp,
     World,
     attribution,
     caught,
@@ -350,6 +351,87 @@ def test_a_model_call_may_spend_what_is_left_and_nothing_starts_once_it_is_gone(
 
     assert [(key, cap) for _, key, cap in world.prompts] == [(KEY, 5.0), ("acme/app#8", pytest.approx(0.1))]
     assert "acme/app#9 (budget)" in world.of("report")[0].body  # nothing is left: no third call
+
+
+# --- a call omp stops at the run's cap -------------------------------------------------------------------
+
+CUT = "an omp call that hit the cap it was given: exit 3, no reply, and what it had spent"
+
+
+@pytest.mark.parametrize("spent", [0.05, 0.01])  # all of what was left, or less: the accounting must not be trusted to reach zero
+def test_a_label_call_omp_stops_at_the_runs_cap_waits_and_the_fix_is_not_left_behind(world: World, spent: float) -> None:
+    backlog = (pull(8, merged="2026-11-20T09:00:00Z"), attribution("ok", 4))  # merged weeks ago: only this window sees it
+    world.report = report(
+        fix_ok(7), backlog, (pull(9, merged="2026-11-21T09:00:00Z"), attribution("ok", 5)), since=date(2026, 11, 15)
+    )
+    world.omp = ScriptedOmp((0, label(category="spec-change"), 4.95), (3, "", spent))  # #8 is cut at the $0.05 that was left
+    anchor = datetime(2026, 11, 16, 23, 0, tzinfo=UTC)  # --since 2026-11-15: midnight in Paris, plus the 2 days of overlap
+
+    code = world.run(since=date(2026, 11, 15))
+
+    assert code == 0  # waiting for the budget is not a failure
+    step = world.ledger().step("acme/app#8", "label")
+    assert step is not None and step.status == "waiting" and step.cost == pytest.approx(spent), CUT
+    assert "spending cap" in str(step.reason)
+    assert world.omp.caps() == [pytest.approx(5.0), pytest.approx(0.05)]  # no third call: omp said the budget is reached
+    assert world.status("acme/app#9", "label") is None
+    assert learn_state.read_bookmark(world.state / "learn") == anchor  # the window still reaches #8 next night
+    body = world.of("report")[0].body
+    assert "Waiting for the next run (2)" in body and "acme/app#8 (budget: omp stopped the label call" in body
+    assert "acme/app#9 (budget)" in body and f"Spend ${4.95 + spent:.2f} of $5.00" in body and "Failed" not in body
+
+    world.omp.calls += [(0, label(), 0.3), (0, label(), 0.3)]  # the next night has its own budget
+    world.replays["acme/app#8"] = [caught()]
+    world.replays["acme/app#9"] = [caught()]
+    assert world.run(now=NOW + timedelta(days=1)) == 0
+
+    assert world.omp.kinds() == ["label"] * 4 and world.status("acme/app#8", "label") == "ok"
+    assert learn_state.read_bookmark(world.state / "learn") == NOW + timedelta(days=1)
+    assert len(world.of("eval-case")) == 2
+
+
+def test_a_rule_call_omp_stops_at_the_runs_cap_waits_and_keeps_the_label_and_the_replay_it_paid_for(world: World) -> None:
+    world.report = report(fix_ok())
+    world.replays[KEY] = [missed()]
+    world.omp = ScriptedOmp((0, label(), 0.3), (3, "", 0.2))  # the rule call is cut
+
+    assert world.run(since=date(2026, 12, 8)) == 0
+
+    assert [world.status(KEY, s) for s in ("label", "gate", "replay", "item", "rule")] == ["ok", "ok", "ok", "ok", "waiting"]
+    assert world.status(KEY, "candidate") is None and len(world.of("eval-case")) == 1  # the case is proposed: it needs no rule
+    assert learn_state.read_bookmark(world.state / "learn") == ANCHOR  # the fix is not settled
+    assert f"{KEY} (budget: omp stopped the rule call" in world.of("report")[0].body
+
+    world.omp.calls.append((0, rule(), 0.2))
+    assert world.run(now=NOW + timedelta(days=1)) == 0
+
+    assert world.omp.kinds() == ["label", "rule", "rule"] and len(world.replayed) == 1  # nothing paid for is paid twice
+    assert world.status(KEY, "rule") == "ok" and world.status(KEY, "candidate") == "ok"
+    assert learn_state.read_bookmark(world.state / "learn") == NOW + timedelta(days=1)
+
+
+def test_a_comparison_call_omp_stops_at_the_runs_cap_waits_and_keeps_the_draft_it_paid_for(world: World) -> None:
+    world.report = report(fix_ok(7), fix_ok(8, intro=4))
+    world.replays[KEY] = [missed()]
+    world.replays["acme/app#8"] = [missed()]
+    other = rule(id="do-not-fire-and-forget", title="Do not fire and forget")
+    world.omp = ScriptedOmp(
+        (0, label(), 0.3), (0, rule(), 0.3),  # #7: its draft starts the first candidate
+        (0, label(), 0.3), (0, other, 0.3), (3, "", 0.05),  # #8: a draft with another id, and the comparison is cut
+    )  # fmt: skip
+
+    assert world.run(since=date(2026, 12, 8)) == 0
+
+    assert world.status("acme/app#8", "rule") == "ok" and world.status("acme/app#8", "candidate") == "waiting"
+    assert learn_state.read_bookmark(world.state / "learn") == ANCHOR
+    assert world.of("checklist-item") == []
+
+    world.omp.calls.append((0, reply_same("await-the-audit-write"), 0.1))
+    assert world.run(now=NOW + timedelta(days=1)) == 0
+
+    assert world.omp.kinds() == ["label", "rule", "label", "rule", "compare", "compare"]  # the draft was not asked for again
+    assert world.ledger().groups["await-the-audit-write"].fixes == [KEY, "acme/app#8"]
+    assert [c.title for c in world.of("checklist-item")] == ["Checklist item await-the-audit-write: 2 fixes the review missed"]
 
 
 def test_limit_works_on_that_many_fixes_and_names_the_rest(world: World) -> None:

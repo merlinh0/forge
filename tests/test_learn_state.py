@@ -31,6 +31,20 @@ def test_the_latest_result_of_a_step_wins_and_every_cost_is_counted(tmp_path: Pa
     assert again.steps == ledger.steps
 
 
+def test_a_step_that_waited_keeps_its_cost_and_the_next_attempt_replaces_it(tmp_path: Path) -> None:
+    ledger = Ledger.load(tmp_path / "ledger.jsonl")
+    ledger.record("acme/app#7", "label", "waiting", "r1", T0, cost=0.05, reason="omp stopped the call at the run's spending cap")
+
+    waiting = Ledger.load(tmp_path / "ledger.jsonl")
+    step = waiting.step("acme/app#7", "label")
+    assert step is not None and (step.status, step.cost, step.reason) == (
+        "waiting", 0.05, "omp stopped the call at the run's spending cap"
+    )  # fmt: skip
+    ledger.record("acme/app#7", "label", "ok", "r2", T0, cost=0.5)
+
+    assert Ledger.load(tmp_path / "ledger.jsonl").spent == {"r1": 0.05, "r2": 0.5}
+
+
 def test_a_candidate_rule_collects_its_fixes_and_follows_its_item_to_a_verdict(tmp_path: Path) -> None:
     ledger = Ledger.load(tmp_path / "ledger.jsonl")
     rule: dict[str, object] = {"id": "await-audit-write", "title": "t"}

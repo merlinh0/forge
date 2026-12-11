@@ -34,11 +34,16 @@ RULE_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 class ModelError(Exception):
-    """A model call failed. `cost` is what it spent anyway: the budget counts it."""
+    """A model call failed. `cost` is what it spent anyway: the budget counts it.
 
-    def __init__(self, reason: str, cost: float = 0.0) -> None:
+    `capped`: omp stopped it at the `--max-cost` it was given, which is what was left of the run's budget. The budget ran
+    out, not the question: the fix is not to blame, and the step waits for a run with budget.
+    """
+
+    def __init__(self, reason: str, cost: float = 0.0, capped: bool = False) -> None:
         super().__init__(reason)
         self.cost = cost
+        self.capped = capped
 
 
 class ReplyError(Exception):
@@ -447,7 +452,7 @@ class OmpAsk:
         cost = bench.session_cost(session)
         if code != 0:
             why = {bench.MAX_COST_EXIT: "it reached its spending cap", bench.TIMED_OUT: "it timed out"}.get(code, "it failed")
-            raise ModelError(f"omp exited {code} ({why}): {output.strip()[-300:]}", cost)
+            raise ModelError(f"omp exited {code} ({why}): {output.strip()[-300:]}", cost, capped=code == bench.MAX_COST_EXIT)
         return Reply(output.strip(), cost)
 
 

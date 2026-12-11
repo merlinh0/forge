@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from conftest import write_profile
 
 from agent_forge import inbox, learn, outcomes, profile
-from agent_forge.learn_model import Material, Replayed, Reply
+from agent_forge.learn_model import Ask, Material, OmpAsk, Replayed, Reply
 
 ZONE = ZoneInfo("Europe/Paris")
 NOW = datetime(2026, 12, 11, 1, 30, tzinfo=UTC)  # Friday, 02:30 in Paris
@@ -79,6 +79,32 @@ def report(
 Outcome = str | tuple[str, float] | Exception
 
 
+class ScriptedOmp:
+    """omp for `OmpAsk`: each call gets the next scripted (exit code, reply, USD spent) and leaves a transcript with its cost."""
+
+    def __init__(self, *calls: tuple[int, str, float]) -> None:
+        self.calls = list(calls)
+        self.argvs: list[list[str]] = []
+
+    def __call__(self, argv: Sequence[str], cwd: Path, env: Mapping[str, str], timeout: float) -> tuple[int, str]:
+        self.argvs.append(list(argv))
+        code, text, cost = self.calls.pop(0)
+        sessions = Path(argv[argv.index("--session-dir") + 1])
+        usage = {"input": 1, "output": 1, "cost": {"total": cost}}
+        line = {"type": "message", "id": f"a{len(self.argvs)}", "message": {"role": "assistant", "usage": usage}}
+        (sessions / "main.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
+        return code, text
+
+    def kinds(self) -> list[str]:
+        """What each call asked, from the start of its prompt."""
+        starts = {"You label one defect": "label", "A code review of the pull request": "rule", "Two review rules": "compare"}
+        return [next(kind for start, kind in starts.items() if argv[-1].startswith(start)) for argv in self.argvs]
+
+    def caps(self) -> list[float]:
+        """The --max-cost each call was given: what was left of the run's budget."""
+        return [float(argv[argv.index("--max-cost") + 1]) for argv in self.argvs]
+
+
 @dataclass
 class World:
     """The services a run reads, scripted. `asks` and `replays` map a fix's key to the outcomes of its successive calls."""
@@ -98,6 +124,8 @@ class World:
     spawned: list[list[str]] = field(default_factory=list[list[str]])
     logs: list[str] = field(default_factory=list[str])
     gathered: list[str] = field(default_factory=list[str])
+    omp: ScriptedOmp | None = None  # when set, the models are asked through the real OmpAsk, with omp played by this
+    omp_ask: OmpAsk | None = field(default=None, init=False)
 
     @property
     def state(self) -> Path:
@@ -118,6 +146,13 @@ class World:
         if key in self.gather_fails:
             raise self.gather_fails[key]
         return Material(fix.title, "", "fix diff", intro.title, "", DIFF, 6)
+
+    def asker(self) -> Ask:
+        if self.omp is None:
+            return self.ask
+        if self.omp_ask is None:  # one for the whole world: its calls are numbered across the runs, as the transcripts are kept
+            self.omp_ask = OmpAsk("m-label", self.root / "calls", {}, self.omp)
+        return self.omp_ask
 
     def ask(self, prompt: str, purpose: str, cap: float) -> Reply:
         kind, key = purpose.split(" ", 1)
@@ -146,7 +181,7 @@ class World:
             collect=self.collect,
             clone_of=lambda repo: home / "clones" / repo.replace("/", "__"),
             gather=self.gather,
-            ask=self.ask,
+            ask=self.asker(),
             replay=self.replay,
             replay_cap=self.replay_cap,
             spawn=self.spawn,

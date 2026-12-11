@@ -239,6 +239,14 @@ def test_a_failed_model_call_still_reports_what_it_spent(tmp_path: Path) -> None
     assert failed.value.cost == 0.1
 
 
+def test_only_a_call_stopped_at_its_spending_cap_is_marked_capped(tmp_path: Path) -> None:
+    """`OmpAsk` passes what is left of the run's budget as the cap: a call stopped there says the budget ran out."""
+    for code, capped in ((bench.MAX_COST_EXIT, True), (1, False), (bench.TIMED_OUT, False)):
+        with pytest.raises(ModelError) as error:
+            OmpAsk("m", tmp_path, {}, FakeOmp("", code=code, cost=0.1))("p", "x", 1)
+        assert (error.value.capped, error.value.cost) == (capped, 0.1), code
+
+
 # --- the replay -----------------------------------------------------------------------------------
 
 

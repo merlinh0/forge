@@ -160,12 +160,16 @@ class _Run:
         self.prof, self.learn, self.state_dir, self.services, self.now = prof, learn, state_dir, services, now
         self.ledger, self.run_id, self.tally = ledger, run_id, Tally()
         self.spent = 0.0
+        self.budget_reached = False  # omp stopped a call at the cap it was given: nothing paid starts again in this run
         self.materials: dict[str, Material] = {}
         self.unavailable: list[str] = []  # sources that failed: one alert, and the bookmark stays
 
     @property
     def remaining(self) -> float:
-        return round(self.learn.max_cost - self.spent, 6)  # micro-dollars: float dust is not budget
+        """USD this run may still spend. None once omp says its cap was reached, whatever the transcripts add up to."""
+        return (
+            0.0 if self.budget_reached else round(self.learn.max_cost - self.spent, 6)
+        )  # micro-dollars: float dust is not budget
 
     # --- the ledger's view of a fix ---
 
@@ -186,12 +190,12 @@ class _Run:
             return "item"
         if replay.data.get("caught") is True:
             return "done"
-        if (rule := step(key, "rule")) is None or rule.status == "failed":
+        if (rule := step(key, "rule")) is None or rule.status in ("failed", "waiting"):
             return "rule"
         if rule.status == "skipped":
             return "done"
         candidate = step(key, "candidate")
-        return "candidate" if candidate is None or candidate.status == "failed" else "done"
+        return "candidate" if candidate is None or candidate.status in ("failed", "waiting") else "done"
 
     def settled(self, key: str) -> bool:
         """Done, skipped with its reason, or failed with its reason: what the bookmark may move past."""
@@ -232,6 +236,15 @@ class _Run:
         self.services.log(f"  waits for the next run: {why}")
         return False
 
+    def call_failed(self, fix: Fix, step: str, error: ModelError) -> bool:
+        """A model call that gave no answer. When omp stopped it at the cap of what was left, the budget ran out, not the
+        fix: the step waits for the next run, its spend kept, and nothing paid starts again in this one."""
+        if not error.capped:
+            return self.fail(fix, step, str(error), error.cost)
+        self.budget_reached = True
+        self.record(fix.key, step, "waiting", error.cost, str(error))
+        return self.wait(fix, f"budget: omp stopped the {step} call at the run's spending cap")
+
     # --- steps: each returns True when the next one can start ---
 
     def material(self, fix: Fix) -> Material:
@@ -256,7 +269,7 @@ class _Run:
         try:
             reply = self.services.ask(label_prompt(fix.pull.repo, material), f"label {fix.key}", self.remaining)
         except ModelError as e:
-            return self.fail(fix, "label", str(e), e.cost)
+            return self.call_failed(fix, "label", e)
         try:
             label = parse_label(reply.text)
         except ReplyError as e:
@@ -362,7 +375,7 @@ class _Run:
                 rule_prompt(defect, where, trigger, material.intro_diff, existing), f"rule {fix.key}", self.remaining
             )
         except ModelError as e:
-            return self.fail(fix, "rule", str(e), e.cost)
+            return self.call_failed(fix, "rule", e)
         try:
             drafted = parse_rule(reply.text)
             if isinstance(drafted, str) or any(drafted.id == known for known, _ in existing):
@@ -390,7 +403,7 @@ class _Run:
             try:
                 same = self.services.ask(same_prompt(drafted, pending), f"compare {fix.key}", self.remaining)
             except ModelError as e:
-                return self.fail(fix, "candidate", str(e), e.cost)
+                return self.call_failed(fix, "candidate", e)
             cost = same.cost
             try:
                 group = parse_same_as(same.text, [g.id for g in others]) or drafted.id

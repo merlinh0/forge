@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Literal, cast
 
 DIRECTORY = "learn"
-Status = Literal["ok", "skipped", "failed"]
+# `waiting`: the run's budget ran out during the step. Not a result: nothing is settled, and the next run does the step again.
+Status = Literal["ok", "skipped", "failed", "waiting"]
 GroupState = Literal["pending", "proposed", "adopted", "rejected"]
 ItemKind = Literal["eval-case", "checklist-item"]
 Answer = Literal["approve", "reject"]
@@ -234,7 +235,7 @@ class Ledger:
             if (
                 not isinstance(fix, str)
                 or not isinstance(name, str)
-                or status not in ("ok", "skipped", "failed")
+                or status not in ("ok", "skipped", "failed", "waiting")
                 or not isinstance(cost, int | float)
                 or not isinstance(data, dict)
             ):
