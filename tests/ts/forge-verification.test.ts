@@ -317,6 +317,25 @@ test("the eval commit helper is held to the same rule", () => {
   assert.deepEqual(lines().map(l => [l.via, l.outcome]), [["eval", "blocked"], ["eval", "committed"]]);
 });
 
+test("a check omp moved to the background has proved nothing yet, so it is not evidence", () => {
+  const dir = repo();
+  const { handlers, lines } = setup("enforce");
+  const ctx = session("s1", dir);
+
+  // A long test run that omp auto-backgrounded: its tool_result comes at once, not an error, with the job still running.
+  call(handlers, ctx, "bash", bash("uv run pytest -q"), { details: { async: { state: "running", jobId: "j1" } } });
+  const blocked = call(handlers, ctx, "bash", bash('git commit -m "x"'), { effect: commit(dir) });
+
+  assert.equal(blocked?.block, true); // the tests may still fail: no evidence, so enforce refuses
+  assert.deepEqual(lines().map(l => [l.outcome, l.evidence]), [["blocked", []]]);
+
+  call(handlers, ctx, "bash", bash("uv run pytest -q"), { details: { async: { state: "completed" } } }); // one that finished does
+  const allowed = call(handlers, ctx, "bash", bash('git commit -m "x"'), { effect: commit(dir) });
+
+  assert.equal(allowed, undefined);
+  assert.deepEqual(lines().map(l => [l.outcome, l.evidence]), [["blocked", []], ["committed", ["test"]]]);
+});
+
 test("the outcome comes from HEAD before and after, not from the exit code of the command line", () => {
   const dir = repo();
   const unborn = tmp();

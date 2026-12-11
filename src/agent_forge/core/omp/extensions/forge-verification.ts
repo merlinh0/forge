@@ -3,7 +3,8 @@
  * verification at all.
  *
  * Evidence, per session: the review or verify skill read, `forge checklist match` run, or a test, lint or type-check
- * command that succeeded (forge-verification.json lists the skills and the commands). Each `git commit` in a bash call, and
+ * command that succeeded, not one omp moved to the background and left running (forge-verification.json lists the skills
+ * and the commands). Each `git commit` in a bash call, and
  * each call of the eval `commit` helper, appends a line to verification.jsonl in forge's state directory:
  *   {at, cwd, repo, session, evidence, mode, outcome, sha, via} (+ optOut, allowedBy, blocks).
  * `outcome` is committed, not-committed or unknown, from HEAD before and after the call; `sha` is HEAD after a commit.
@@ -115,7 +116,8 @@ export default function forgeVerification(pi: Api, deps: Deps = {}): void {
         const outcome = outcomeOf(call.head, after, event);
         log({ ...call.record, outcome, sha: outcome === "committed" ? after : null });
       }
-      if (event.isError !== true) learn(session(ctx).evidence, event); // the evidence of this call counts for the next commit
+      // The evidence of this call counts for the next commit, once it succeeded: a job still running has not.
+      if (event.isError !== true && !inBackground(event)) learn(session(ctx).evidence, event);
       return undefined;
     }),
   );
@@ -159,9 +161,12 @@ function learn(evidence: Set<string>, event: ToolEvent): void {
   }
 }
 
+/** omp moved the call to the background and it is still running: the result that came back is not its result. */
+const inBackground = (event: ToolEvent): boolean => event.details?.async?.state === "running";
+
 /** Whether the commit happened, from HEAD before and after the call, whatever else the command line did. */
 function outcomeOf(before: string | null, after: string | null, event: ToolEvent): Outcome {
-  if (event.details?.async?.state === "running") return "unknown"; // still running in the background: HEAD may not have moved yet
+  if (inBackground(event)) return "unknown"; // HEAD may not have moved yet
   if (after) return after === before ? "not-committed" : "committed";
   return event.isError === true ? "not-committed" : "unknown";
 }
