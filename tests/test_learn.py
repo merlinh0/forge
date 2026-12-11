@@ -53,7 +53,85 @@ def test_the_first_run_needs_a_starting_day_and_does_not_invent_one(world: World
     with pytest.raises(LearnError, match=r"no bookmark yet: choose where to start with `forge learn --since YYYY-MM-DD`"):
         world.run()
 
-    assert not (world.state / "learn").exists() and world.windows == []  # nothing was read, nothing written
+    assert not (world.state / "learn").exists() and world.windows == []  # nothing was read, no run was started
+
+
+def alerts(world: World) -> list[inbox.Item]:
+    return sorted(world.of("alert"), key=lambda i: i.title)
+
+
+def test_a_run_that_cannot_start_leaves_an_alert_for_each_day_it_does_not_run(world: World) -> None:
+    world.report = report(fix_ok())
+
+    for now in (NOW, NOW + timedelta(hours=6), NOW + timedelta(days=1)):  # twice the first day, once the next
+        with pytest.raises(LearnError, match="no bookmark yet"):
+            world.run(now=now)
+
+    first, second = alerts(world)  # one a day, however many tries
+    assert first.kind == "alert" and first.actions == () and first.source == "forge learn"
+    assert first.title.startswith("forge learn did not run on 2026-12-11: there is no bookmark yet")
+    assert second.title.startswith("forge learn did not run on 2026-12-12: there is no bookmark yet")
+    assert "no fix was read" in first.body and "LearnError: there is no bookmark yet" in first.body
+    assert not (world.state / "learn").exists() and world.of("report") == []  # no run record: no heartbeat either
+
+
+def test_an_unreadable_ledger_stops_every_night_and_every_night_says_so(world: World) -> None:
+    world.report = report(fix_ok())
+    happy(world)
+    world.run(since=date(2026, 12, 8))
+    ledger = world.state / "learn" / "ledger.jsonl"
+    lines = ledger.read_text(encoding="utf-8").splitlines(keepends=True)
+    ledger.write_text("{not json\n" + "".join(lines[1:]), encoding="utf-8")
+    before = {i.id for i in alerts(world)}
+
+    for night in (1, 2):
+        with pytest.raises(LearnError, match="line 1: not valid JSON"):
+            world.run(now=NOW + timedelta(days=night))
+
+    new = [a for a in alerts(world) if a.id not in before]
+    days = ["forge learn did not run on 2026-12-12", "forge learn did not run on 2026-12-13"]
+    assert [a.title.split(":")[0] for a in new] == days  # the day is in the key: each night has an alert of its own
+    assert all("not valid JSON" in a.body for a in new)
+    record = learn_state.read_run(world.state / "learn")
+    assert record is not None and record.status == "done"  # the failed nights started no run
+
+
+def test_an_unreadable_run_record_and_a_run_already_in_progress_are_alerts_too(world: World) -> None:
+    world.report = report()
+    world.run(since=date(2026, 12, 8))
+    (world.state / "learn" / "run.json").write_text("{nope", encoding="utf-8")
+    with pytest.raises(LearnError, match="not valid JSON"):
+        world.run(now=NOW + timedelta(days=1))
+    learn_state.write_run(world.state / "learn", learn_state.RunRecord("r", NOW, "done"))
+
+    with learn_state.locked(world.state / "learn"), pytest.raises(LearnError, match="another forge learn run holds"):
+        world.run(now=NOW + timedelta(days=2))
+
+    by_day = {a.title.split(":")[0]: a for a in alerts(world)}
+    assert sorted(by_day) == ["forge learn did not run on 2026-12-12", "forge learn did not run on 2026-12-13"]
+    assert "run.json is not valid JSON" in by_day["forge learn did not run on 2026-12-12"].body
+    assert "another forge learn run holds" in by_day["forge learn did not run on 2026-12-13"].body
+
+
+def test_a_dry_run_that_cannot_start_writes_nothing(world: World) -> None:
+    world.report = report(fix_ok())
+
+    with pytest.raises(LearnError, match="no bookmark yet"):
+        world.run(dry_run=True)
+
+    assert not world.state.exists()  # no alert, no state: a dry run only says
+
+
+def test_a_run_that_dies_after_it_started_leaves_one_alert_not_two(world: World) -> None:
+    world.report = report(fix_ok())
+    key = happy(world)
+    world.replays[key] = [RuntimeError("the machine fell over")]
+
+    with pytest.raises(RuntimeError, match="fell over"):
+        world.run(since=date(2026, 12, 8))
+
+    (alert,) = alerts(world)
+    assert "crashed" in alert.title and "did not run" not in alert.title
 
 
 def test_a_fix_goes_through_every_step_and_the_run_ends_with_a_report(world: World) -> None:

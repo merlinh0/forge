@@ -26,6 +26,7 @@ import json
 import shlex
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -492,6 +493,30 @@ def _fixes(report: outcomes.Report) -> list[Fix]:
     return [Fix(p, report.attributions[p.id]) for p in report.pulls if p.id in report.attributions]
 
 
+def not_started(state_dir: Path, now: datetime, error: Exception, log: Callable[[str], None]) -> None:
+    """Tell the owner a run could not begin. A run that dies leaves a record and an alert; one that never starts (a profile
+    that does not load, no bookmark yet, an unreadable ledger, another run holding the lock) leaves neither, and the job's own
+    log is read by nobody. One `alert` per day and per error: the same failure the next night is told again, a repeat that
+    day is not."""
+    day = now.astimezone(UTC).date().isoformat()
+    what = f"{type(error).__name__}: {error}"
+    try:
+        inbox.write_item(
+            state_dir,
+            f"learn:alert:not-started:{day}:{inbox.item_id(what)[:8]}",
+            "alert",
+            inbox.fit_title(f"forge learn did not run on {day}: {error}"),
+            inbox.fit_body(
+                f"`forge learn` stopped before it started a run, so no fix was read and the bookmark stays.\n\n{what}"
+            ),
+            (),
+            SOURCE,
+            now,
+        )
+    except (inbox.InboxError, OSError) as alert_failure:  # the error is the news: a failed alert must not replace it
+        log(f"could not write the alert: {alert_failure}")
+
+
 def run(prof: Profile, state_dir: Path, services: Services, now: datetime, options: Options) -> int:
     learn, config = prof.learn, prof.outcomes
     if learn is None or config is None:
@@ -499,18 +524,24 @@ def run(prof: Profile, state_dir: Path, services: Services, now: datetime, optio
     root = state_dir / DIRECTORY
     if options.dry_run:
         return _dry_run(prof, learn, state_dir, services, now, options)
-    first, last = _window(learn, read_bookmark(root), options, now, config.timezone)  # a usage error writes nothing
-    with locked(root):
-        if options.since is not None and read_bookmark(root) is None:
-            # The day chosen for a first run is its bookmark: until a window settles, every run reads from it, so the nightly
-            # run needs no `--since` once the first one has been made. The overlap is added back: the window subtracts it.
-            start = datetime.combine(options.since, time(), tzinfo=config.timezone).astimezone(UTC)
-            write_bookmark(root, start + timedelta(days=learn.overlap_days))
-        ledger = Ledger.load(root / "ledger.jsonl")
-        run_id = now.strftime("%Y%m%dT%H%M%SZ")
-        previous = read_run(root)
-        work = _Run(prof, learn, state_dir, services, now, ledger, run_id)
-        write_run(root, RunRecord(run_id, now, "running"))
+    with ExitStack() as stack:
+        try:
+            first, last = _window(learn, read_bookmark(root), options, now, config.timezone)  # a usage error writes nothing
+            stack.enter_context(locked(root))
+            if options.since is not None and read_bookmark(root) is None:
+                # The day chosen for a first run is its bookmark: until a window settles, every run reads from it, so the
+                # nightly run needs no `--since` once the first one has been made. The overlap is added back: the window
+                # subtracts it.
+                start = datetime.combine(options.since, time(), tzinfo=config.timezone).astimezone(UTC)
+                write_bookmark(root, start + timedelta(days=learn.overlap_days))
+            ledger = Ledger.load(root / "ledger.jsonl")
+            run_id = now.strftime("%Y%m%dT%H%M%SZ")
+            previous = read_run(root)
+            work = _Run(prof, learn, state_dir, services, now, ledger, run_id)
+            write_run(root, RunRecord(run_id, now, "running"))
+        except Exception as e:  # no run record says that nothing ran, so an alert does
+            not_started(state_dir, now, e, services.log)
+            raise
         services.log(f"forge learn {run_id}")
         try:
             if previous is not None and previous.status == "running":

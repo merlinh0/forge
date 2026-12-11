@@ -120,11 +120,32 @@ def setup(tmp_path: Path, learn: str | None = LEARN) -> tuple[GhWorld, Context, 
     return world, ctx, lines, omp
 
 
+def alerts(ctx: Context) -> list[inbox.Item]:
+    return [e.item for e in inbox.entries(ctx.state_dir) if e.item is not None and e.item.kind == "alert"]
+
+
 def test_forge_learn_needs_a_learn_table_and_says_what_is_missing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _, ctx, _, _ = setup(tmp_path, learn=None)
 
     assert main(["learn", "--dry-run", "--since", "2026-01-12"], ctx) == 2
     assert "needs both an [outcomes] and a [learn] table" in capsys.readouterr().err
+    assert not ctx.state_dir.exists()  # a dry run only says
+
+    assert main(["learn", "--since", "2026-01-12"], ctx) == 2  # the nightly job: nobody reads its log
+    (alert,) = alerts(ctx)
+    assert (
+        alert.title.startswith("forge learn did not run on 20") and "needs both an [outcomes] and a [learn] table" in alert.body
+    )
+
+
+def test_a_profile_that_does_not_load_is_an_alert_too(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _, ctx, _, _ = setup(tmp_path)
+    (ctx.home / ".config/forge/profile/forge.toml").write_text("version = 1\n[learn\n", encoding="utf-8")
+
+    assert main(["learn", "--since", "2026-01-12"], ctx) == 2
+
+    (alert,) = alerts(ctx)
+    assert "forge.toml" in alert.body and "ProfileError" in alert.body and "forge: error" in capsys.readouterr().err
 
 
 def test_the_first_run_cannot_guess_where_to_start(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -134,6 +155,8 @@ def test_the_first_run_cannot_guess_where_to_start(tmp_path: Path, capsys: pytes
     assert main(["learn"], ctx) == 2
 
     assert "no bookmark yet" in capsys.readouterr().err and omp.asked == []
+    (alert,) = alerts(ctx)  # the nightly job has no first run to take its starting day from: someone has to be told
+    assert alert.title.startswith("forge learn did not run on 20") and "no bookmark yet" in alert.body
 
 
 def test_a_dry_run_reads_the_real_outcomes_and_changes_nothing(tmp_path: Path) -> None:
@@ -199,7 +222,9 @@ def test_a_missing_suite_or_arm_stops_before_any_money_is_spent(tmp_path: Path, 
     assert main(["learn", "--since", "2026-01-12"], ctx) == 2
 
     assert "has no arm 'triggered-v9'; it has bare, triggered-v2" in capsys.readouterr().err
-    assert omp.asked == [] and not (ctx.state_dir / "inbox").exists()
+    (alert,) = alerts(ctx)  # the suite is read before any call is made, and a bad config is told about, not only logged
+    assert "has no arm 'triggered-v9'" in alert.body and omp.asked == []
+    assert not (ctx.state_dir / "learn").exists()  # no run, no record
 
 
 def test_the_unavailable_source_of_a_real_run_is_an_alert(tmp_path: Path) -> None:

@@ -395,10 +395,15 @@ def cmd_outcomes(args: argparse.Namespace, ctx: Context) -> int:
 
 
 def cmd_learn(args: argparse.Namespace, ctx: Context) -> int:
-    prof = profile.load(ctx.profile_dir(args.profile))
     now = datetime.now(UTC)
-    host = outcomes.Host(ctx.spawn, ctx.env, ctx.sleep, log=ctx.out)
-    services = learn.production(prof, host, ctx.process, ctx.state_dir, ctx.home, now)
+    try:
+        prof = profile.load(ctx.profile_dir(args.profile))
+        host = outcomes.Host(ctx.spawn, ctx.env, ctx.sleep, log=ctx.out)
+        services = learn.production(prof, host, ctx.process, ctx.state_dir, ctx.home, now)
+    except Exception as e:  # `learn.run` tells about what fails after this; a dry run only says
+        if not args.dry_run:
+            learn.not_started(ctx.state_dir, now, e, ctx.out)
+        raise
     return learn.run(prof, ctx.state_dir, services, now, learn.Options(args.dry_run, args.since, args.limit))
 
 
