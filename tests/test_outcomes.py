@@ -27,6 +27,17 @@ Json = dict[str, object]
 Files = Mapping[str, str | bytes | None]  # a commit's files by path: text, bytes, or None to delete
 
 
+def listed(number: int, title: str, merged_at: str, author: str, base_repo: str) -> Json:
+    """One merged PR as `commits/<sha>/pulls` lists it: `base.repo` is the repository the PR was opened in."""
+    return {
+        "number": number,
+        "title": title,
+        "merged_at": merged_at,
+        "user": {"login": author},
+        "base": {"repo": {"full_name": base_repo}},
+    }
+
+
 @dataclass(frozen=True)
 class FakePull:
     author: str
@@ -167,12 +178,10 @@ class World:
         rows = [line.split("\t")[:2] for line in done.stdout.splitlines()]
         return sum(int(a) for a, _ in rows if a != "-"), sum(int(d) for _, d in rows if d != "-")
 
-    def answer(self, repo: str, sha: str, pr: tuple[int, str, str, str] | None = None) -> None:
-        """What `commits/<sha>/pulls` lists: one merged PR (number, title, merged_at, author), or none for a direct push."""
-        found: list[Json] = []
-        if pr:
-            found.append({"number": pr[0], "title": pr[1], "merged_at": pr[2], "user": {"login": pr[3]}})
-        self.commit_pulls[(repo, sha)] = found
+    def answer(self, repo: str, sha: str, pr: tuple[int, str, str, str] | None = None, base_repo: str | None = None) -> None:
+        """What `commits/<sha>/pulls` lists: one merged PR (number, title, merged_at, author) of `base_repo`, by default
+        `repo` itself, or none for a direct push."""
+        self.commit_pulls[(repo, sha)] = [listed(*pr, base_repo or repo)] if pr else []
 
     def spawn(self, argv: Sequence[str], env: Mapping[str, str], timeout: float) -> Done:
         if argv[0] == "git":
@@ -550,6 +559,54 @@ def test_a_lookup_github_refuses_is_a_failed_fix_not_a_dropped_one(world: World,
     assert fixes[4]["status"] == "ok"  # the rest is unharmed
     assert world.sleeps == []  # a 404 will not change: no retry
     assert {u["repo"] for u in cast(list[Json], data["unavailable"])} == {"acme/app", "acme/gone"}
+
+
+def fork_history(world: World) -> str:
+    """acme/fork: its first commit reached it from the repository it was forked from; PR 2 of the fork fixes a line of it.
+
+    Returns the first commit, the suspect GitHub is asked about.
+    """
+    repo = world.repo("acme/fork")
+    base = world.commit(repo, "feat: x", {"src/x.ts": numbered("x")})
+    fix = world.commit(repo, "fix: x", {"src/x.ts": numbered("x", {2: "x2-fixed"})})
+    world.pull("me", "acme/fork", 2, "fix: x", "2026-01-15T09:00:00Z", fix)
+    return base
+
+
+def test_a_pr_of_the_parent_repository_is_not_the_introducing_pr_of_a_fork(world: World, home: Path) -> None:
+    base = fork_history(world)
+    # GitHub lists the parent's PR 2, which brought the commit; the fork's own PR 2 is the fix.
+    world.answer("acme/fork", base, (2, "feat: x", "2026-01-05T10:00:00Z", "me"), base_repo="acme/upstream")
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 0
+    assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("intro-direct-push", None, 1.0, 1)]
+
+
+def test_the_pr_of_the_fork_wins_over_an_earlier_one_of_its_parent(world: World, home: Path) -> None:
+    base = fork_history(world)
+    world.commit_pulls[("acme/fork", base)] = [
+        listed(9, "feat: x upstream", "2026-01-05T10:00:00Z", "me", "acme/upstream"),
+        listed(1, "feat: x", "2026-01-10T10:00:00Z", "me", "Acme/Fork"),  # the name's case is GitHub's, not ours
+    ]
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 0
+    assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("ok", 1, 1.0, 1)]
+
+
+def test_a_listed_pr_without_its_base_repository_is_a_failed_lookup(world: World, home: Path) -> None:
+    base = fork_history(world)
+    unsaid: Json = {"number": 1, "title": "feat: x", "merged_at": "2026-01-10T10:00:00Z", "user": {"login": "me"}}
+    world.commit_pulls[("acme/fork", base)] = [unsaid]
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 1
+    (fix,) = cast(list[Json], data["fixes"])
+    assert fix["status"] == "lookup-failed" and "expected an object" in str(fix["detail"])
 
 
 def test_a_fetch_that_fails_leaves_the_fixes_missing_their_commit_with_git_error(world: World, home: Path) -> None:

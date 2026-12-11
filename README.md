@@ -166,7 +166,7 @@ A fix is attributed with the method of the review eval: `git blame --first-paren
 |---|---|
 | `ok` | The introducing PR is one of the accounts'. |
 | `intro-other-author` | It is someone else's. |
-| `intro-direct-push` | The suspect commit came from no merged PR. |
+| `intro-direct-push` | The suspect commit came from no merged PR of the repository. A fork also sees the PRs of the repository it was forked from, numbered there; they are not counted. |
 | `no-old-lines` | The fix only adds lines, or only touches tests, docs, lock and data files. |
 | `no-clone`, `commit-missing`, `blame-empty`, `lookup-failed` | Not attributed: no clone could be had, the clone lacks the fix's commit (even after a fetch, or the fetch failed: the reason carries git's error), git could not blame the lines, GitHub could not say which PR merged the suspect commit. |
 | `diff-mismatch` | Not attributed: the fix's merge commit is only part of its PR. A rebase merge leaves a PR's commits on the branch one by one and GitHub names the last, so reading that commit alone would read a fraction of the fix. forge compares the lines the commit changes with the PR's `additions` and `deletions` (renames followed, binary files uncounted); the reason carries both pairs. A merge commit holds its PR whole and is not compared. |

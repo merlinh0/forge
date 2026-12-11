@@ -288,7 +288,11 @@ class GitHub:
         return nodes
 
     def pulls_of(self, account: str, repo: str, commit: str) -> tuple[Intro, ...] | str:
-        """The merged PRs that contain the commit (none: a direct push), or why GitHub could not say."""
+        """The merged PRs of `repo` that contain the commit (none: a direct push), or why GitHub could not say.
+
+        The endpoint answers for the whole fork network: asked about a fork, it also lists the PRs of the repository it was
+        forked from, numbered in that repository. Those are not PRs of `repo`, and a number alone would identify the wrong one.
+        """
         what = f"PRs of {repo}@{commit[:10]}"
         try:
             items = _list(_json(self.api(account, what, f"repos/{repo}/commits/{commit}/pulls?per_page=100"), what), what)
@@ -296,6 +300,8 @@ class GitHub:
             for item in items:
                 pr = _obj(item, what)
                 if pr.get("merged_at") is None:
+                    continue
+                if _get(_obj(_obj(pr.get("base"), what).get("repo"), what), "full_name", str, what).lower() != repo.lower():
                     continue
                 login = _get(_obj(pr.get("user"), what), "login", str, what)
                 found.append(
