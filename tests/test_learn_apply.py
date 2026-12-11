@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import date
 from pathlib import Path
 from typing import cast
@@ -257,3 +258,74 @@ def test_a_render_that_failed_after_a_rule_marked_cases_tune_runs_again_on_the_r
     assert retried.ok and retried.message == f"rule {BODY_RULE} was already in checklist.yml; 0 case(s) marked tune"
     assert len(world.spawned) == renders + 2  # the suites were rendered after all
     assert [i.id for i in checklist.load(world.root / "profile/checklist.yml")].count(BODY_RULE) == 1
+
+
+# --- approvals at once -----------------------------------------------------------------------------
+
+
+def race(world: World, monkeypatch: pytest.MonkeyPatch, first: inbox.Item, second: inbox.Item) -> dict[str, inbox.Result]:
+    """Two approvals applied at the same time, as the bot applies them (one `forge inbox apply` for each, in parallel).
+
+    The first is held right before it writes the cases file, from what it read; the second is given time to run to its
+    end. When nothing serialises them the second finishes first and the first then writes over its change.
+    """
+    paused, resume = threading.Event(), threading.Event()
+    replace = learn.replace_text
+
+    def slow_replace(path: Path, text: str) -> None:
+        if threading.current_thread().name == "first" and path.name == "cases.json":
+            paused.set()
+            resume.wait(timeout=10)
+        replace(path, text)
+
+    monkeypatch.setattr(learn, "replace_text", slow_replace)
+    results: dict[str, inbox.Result] = {}
+
+    def approve(item: inbox.Item) -> None:
+        results[item.id] = apply(world, item)
+
+    threads = [threading.Thread(target=approve, args=(i,), name=n) for n, i in (("first", first), ("second", second))]
+    threads[0].start()
+    assert paused.wait(timeout=10)
+    threads[1].start()
+    threads[1].join(timeout=0.5)  # nothing in the way: it is done long before this. A lock holds it here until the first ends
+    resume.set()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    return results
+
+
+def test_two_case_approvals_at_once_both_land(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    propose(world, 7, 8)
+    first, second = sorted(world.of("eval-case"), key=lambda i: i.title)
+    for item in (first, second):
+        answer(world, item, "approve")
+
+    results = race(world, monkeypatch, first, second)
+
+    assert all(r.ok for r in results.values()) and len(results) == 2
+    assert [(c["id"], c["split"]) for c in cases(world)] == [
+        ("old-1-2", "held-out"),
+        ("app-3-7", "held-out"),
+        ("app-4-8", "held-out"),
+    ]
+
+
+def test_a_rule_and_a_case_approved_at_once_both_land_and_the_case_follows_the_rule(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    propose(world, 7, 8)
+    early = card(world, "eval-case", "app-3-7")
+    answer(world, early, "approve")
+    assert apply(world, early).ok  # the rule below will mark this case tune: it rewrites the cases file
+    rule_card, late = card(world, "checklist-item"), card(world, "eval-case", "app-4-8")
+    for item in (rule_card, late):
+        answer(world, item, "approve")
+
+    results = race(world, monkeypatch, rule_card, late)  # the rule holds the file first, from its read
+
+    assert all(r.ok for r in results.values()) and len(results) == 2
+    assert [i.id for i in checklist.load(world.root / "profile/checklist.yml")] == ["existing-rule", BODY_RULE]
+    # The late case was approved after the rule: it enters as `tune`, because the rule's verdict is in the ledger it reads.
+    assert [(c["id"], c["split"]) for c in cases(world)] == [("old-1-2", "held-out"), ("app-3-7", "tune"), ("app-4-8", "tune")]

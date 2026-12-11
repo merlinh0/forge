@@ -68,6 +68,7 @@ from .learn_state import (
     read_bookmark,
     read_run,
     replace_text,
+    serialised,
     stamp,
     write_bookmark,
     write_run,
@@ -812,16 +813,20 @@ def handler(
     def apply(item: inbox.Item, answer: Answer) -> str:
         if prof.learn is None:
             raise inbox.ApplyFailed(f"{prof.root / 'forge.toml'} has no [learn] table")
-        ledger = Ledger.load(state_dir / DIRECTORY / "ledger.jsonl")
-        if (found := ledger.emitted.get(item.id)) is None:
-            raise inbox.ApplyFailed(f"the ledger does not know item {item.id}: forge learn did not write it")
-        if answer == "reject":
-            ledger.verdict(item.id, "reject", clock())
-            what = "the case" if found.kind == "eval-case" else "the rule"
-            return f"rejected: {what} {found.ref} is not added, and not proposed again"
-        if found.kind == "eval-case":
-            return _approve_case(prof, prof.learn, ledger, item, found.ref, spawn, env, clock)
-        return _approve_rule(prof, prof.learn, ledger, item, found.ref, spawn, env, clock)
+        # The bot applies items in parallel, and every approval reads the cases file or checklist.yml, changes it and writes it
+        # back: two at once would each write from the same read, and the second would drop what the first added. The ledger is
+        # read under the lock too, so a case approved after a rule knows the rule was adopted.
+        with serialised(state_dir / DIRECTORY / "apply.lock"):
+            ledger = Ledger.load(state_dir / DIRECTORY / "ledger.jsonl")
+            if (found := ledger.emitted.get(item.id)) is None:
+                raise inbox.ApplyFailed(f"the ledger does not know item {item.id}: forge learn did not write it")
+            if answer == "reject":
+                ledger.verdict(item.id, "reject", clock())
+                what = "the case" if found.kind == "eval-case" else "the rule"
+                return f"rejected: {what} {found.ref} is not added, and not proposed again"
+            if found.kind == "eval-case":
+                return _approve_case(prof, prof.learn, ledger, item, found.ref, spawn, env, clock)
+            return _approve_rule(prof, prof.learn, ledger, item, found.ref, spawn, env, clock)
 
     return apply
 

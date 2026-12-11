@@ -5,6 +5,7 @@
     bookmark.json  where the last fully settled window ended
     run.json       the run in progress, or the last one: a record that never finished is a crash
     lock           held for the length of a run
+    apply.lock     held by one `forge inbox apply` at a time, for the length of its handler
 
 Every event is written and flushed before the step after it starts, so a crash loses at most the step in flight.
 """
@@ -20,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import IO, Literal, cast
 
 DIRECTORY = "learn"
 # `waiting`: the run's budget ran out during the step. Not a result: nothing is settled, and the next run does the step again.
@@ -79,16 +80,33 @@ def read_object(path: Path) -> dict[str, object] | None:
     return cast(dict[str, object], data)
 
 
+def _flock(f: IO[str], wait: bool) -> bool:
+    """Take the exclusive lock on an open file. False when `wait` is off and another holds it."""
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
 @contextmanager
 def locked(directory: Path) -> Generator[None]:
     """One run at a time: a second `forge learn` fails at once instead of waiting behind a long run."""
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "lock").open("a") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as e:
-            raise LearnError(f"another forge learn run holds {directory / 'lock'}") from e
+        if not _flock(f, wait=False):
+            raise LearnError(f"another forge learn run holds {directory / 'lock'}")
         yield  # the lock goes with the file descriptor: a crashed run never leaves it behind
+
+
+@contextmanager
+def serialised(path: Path) -> Generator[None]:
+    """Wait for the lock on `path`, then hold it. For what reads a shared file, changes it and writes it back: two of them at
+    once each write from the same read, and the second write drops the first one's change."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        _flock(f, wait=True)
+        yield  # released with the file descriptor, so a holder that dies frees the next one
 
 
 # --- bookmark and run record ---------------------------------------------------------------------

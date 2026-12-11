@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -170,3 +171,33 @@ def test_replace_text_keeps_the_mode_of_the_file_it_replaces(tmp_path: Path) -> 
 
     assert path.read_text(encoding="utf-8") == "[1]\n" and stat.S_IMODE(path.stat().st_mode) == 0o644
     assert [p.name for p in tmp_path.iterdir()] == ["cases.json"]  # no temporary file left
+
+
+def test_serialised_makes_the_second_caller_wait_where_locked_refuses(tmp_path: Path) -> None:
+    path = tmp_path / "apply.lock"
+    order: list[str] = []
+    held, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with learn_state.serialised(path):
+            order.append("holder in")
+            held.set()
+            release.wait(timeout=10)
+            order.append("holder out")
+
+    def waiter() -> None:
+        with learn_state.serialised(path):
+            order.append("waiter in")
+
+    first = threading.Thread(target=holder)
+    first.start()
+    assert held.wait(timeout=10)
+    second = threading.Thread(target=waiter)
+    second.start()
+    second.join(timeout=0.3)
+
+    assert second.is_alive() and order == ["holder in"]  # it waits, it does not fail
+    release.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert order == ["holder in", "holder out", "waiter in"]
