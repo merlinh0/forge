@@ -687,6 +687,15 @@ def test_a_diff_quoted_by_git_still_names_every_file(repo: Path) -> None:
     assert sorted(change.paths) == ["café/ünï.png", 'say "hi".txt', "tab\there.bin"]
 
 
+def test_git_change_names_a_binary_file_whose_quoted_name_keeps_its_utf8_as_it_is(repo: Path) -> None:
+    # `git_change` reads UTF-8 raw (core.quotepath=false), but a quote and a tab still make git quote the name
+    put(repo, 'café "q"\tx.bin', b"\0bin")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "a name git quotes around raw UTF-8")
+
+    assert 'café "q"\tx.bin' in checklist.git_change("main", repo).paths
+
+
 def test_git_change_with_an_unknown_base_says_what_git_said(repo: Path) -> None:
     with pytest.raises(ChecklistError, match=r"merge-base.*no-such-branch"):
         checklist.git_change("no-such-branch", repo)
