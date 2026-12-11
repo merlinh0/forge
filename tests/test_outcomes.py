@@ -94,8 +94,8 @@ class World:
         self.git(self.root, "clone", "--quiet", f"https://github.com/{name}.git", str(clone))
         return clone
 
-    def commit(self, clone: Path, message: str, files: Mapping[str, str | None]) -> str:
-        """Writes the files (None deletes), commits and pushes to the fake GitHub; the commit's sha."""
+    def write(self, clone: Path, files: Mapping[str, str | None]) -> None:
+        """Writes the files (None deletes) and stages everything."""
         for name, text in files.items():
             path = clone / name
             if text is None:
@@ -104,7 +104,26 @@ class World:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
         self.git(clone, "add", "--all")
+
+    def commit(self, clone: Path, message: str, files: Mapping[str, str | None]) -> str:
+        """Writes the files (None deletes), commits and pushes to the fake GitHub; the commit's sha."""
+        self.write(clone, files)
         self.git(clone, "commit", "--quiet", "--message", message)
+        self.git(clone, "push", "--quiet", "origin", "HEAD:main")
+        return self.git(clone, "rev-parse", "HEAD")
+
+    def merge(self, clone: Path, message: str, *steps: Mapping[str, str | None]) -> str:
+        """A PR merged with a merge commit: one commit per step on a branch, `merge --no-ff` into main, pushed.
+
+        Returns the merge commit's sha, the one GitHub names as the PR's `mergeCommit`.
+        """
+        self.git(clone, "checkout", "--quiet", "-b", "topic")
+        for number, files in enumerate(steps, 1):
+            self.write(clone, files)
+            self.git(clone, "commit", "--quiet", "--message", f"{message} ({number}/{len(steps)})")
+        self.git(clone, "checkout", "--quiet", "main")
+        self.git(clone, "merge", "--quiet", "--no-ff", "--message", message, "topic")
+        self.git(clone, "branch", "--quiet", "--delete", "--force", "topic")
         self.git(clone, "push", "--quiet", "origin", "HEAD:main")
         return self.git(clone, "rev-parse", "HEAD")
 
@@ -556,6 +575,47 @@ def test_a_pure_insertion_weighs_half_a_line_on_each_neighbour(world: World) -> 
 
     # The insertion gives its two neighbours half a line each, one line in all; the two modified lines of b.ts count two.
     assert result == outcomes.Blamed(world.git(repo, "rev-parse", "HEAD~1"), 0.67, 2)
+
+
+def merge_history(world: World) -> dict[str, str]:
+    """acme/merged: PR 1 writes src/x.ts lines 1-3 in three commits, PR 2 lines 4-5 in one, PR 3 rewrites all five.
+
+    Every PR is a merge commit. Without `--first-parent` PR 1's lines belong to three commits of one line each and PR 2's to a
+    single commit of two lines, so PR 2 would own more lines than any one commit of PR 1.
+    """
+    repo = world.repo("acme/merged")
+    commits = {"base": world.commit(repo, "chore: init", {"README.md": "docs\n"})}
+    commits["one"] = world.merge(
+        repo, "Merge pull request #1 from acme/one", {"src/x.ts": "x1\n"}, {"src/x.ts": "x1\nx2\n"}, {"src/x.ts": "x1\nx2\nx3\n"}
+    )
+    commits["two"] = world.merge(repo, "Merge pull request #2 from acme/two", {"src/x.ts": "x1\nx2\nx3\nx4\nx5\n"})
+    fixed = "".join(f"x{i}-fixed\n" for i in range(1, 6))
+    commits["fix"] = world.merge(repo, "Merge pull request #3 from acme/fix", {"src/x.ts": fixed})
+    return commits
+
+
+def test_a_merged_pr_owns_its_lines_as_one_not_commit_by_commit(world: World) -> None:
+    commits = merge_history(world)
+    repo = world.root / "dev/acme/merged"
+    pull = Pull("acme/merged", 3, "fix: x", datetime(2026, 1, 15, tzinfo=UTC), commits["fix"], "me")
+
+    result = outcomes.blame_fix(world.host(), repo, pull)
+
+    # PR 1 wrote three of the five lines and PR 2 two: PR 1's merge commit wins with 3/5, whatever the commits inside it.
+    assert result == outcomes.Blamed(commits["one"], 0.6, 1)
+
+
+def test_the_pr_of_a_merge_commit_is_known_from_the_search_without_asking_github(world: World, home: Path) -> None:
+    commits = merge_history(world)
+    world.pull("me", "acme/merged", 1, "feat: one", "2026-01-13T09:00:00Z", commits["one"])
+    world.pull("me", "acme/merged", 2, "feat: two", "2026-01-14T09:00:00Z", commits["two"])
+    world.pull("me", "acme/merged", 3, "fix: x", "2026-01-15T09:00:00Z", commits["fix"])
+
+    code, data = report(world, home, "--since", "2026-01-12", "--until", "2026-01-18", clones=local(world))
+
+    assert code == 0
+    assert [outline(f) for f in cast(list[Json], data["fixes"])] == [("ok", 1, 0.6, 1)]
+    assert world.rest_calls == []  # the suspect is the merge commit of PR 1: a PR of the window, so nothing to look up
 
 
 def test_old_ranges_survive_awkward_files(world: World) -> None:

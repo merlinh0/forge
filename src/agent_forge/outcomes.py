@@ -4,8 +4,9 @@ Ported from the review-eval build (bench/review/build.md in the profile):
 1. GitHub search lists the PRs the profile's accounts merged in the window, one GraphQL query per half-month so that none
    reaches the search API's 1000-result cap.
 2. Per ISO week and per repo: merged PRs, `fix` PRs (title starts with `fix`) and reverts.
-3. For each fix, `git blame` at the fix's first parent over the lines the fix changed or deleted (tests, docs, lock and data
-   files left out). The commit that owns most of them is the suspect, and the PR that merged it is the introducing PR.
+3. For each fix, `git blame --first-parent` at the fix's first parent over the lines the fix changed or deleted (tests, docs,
+   lock and data files left out). The commit that owns most of them is the suspect, and the PR that merged it is the
+   introducing PR.
 
 A repo that cannot be cloned or queried leaves its fixes unattributed, with the reason. Nothing is counted as zero.
 """
@@ -466,7 +467,12 @@ class Attribution:
 
 
 def blame_fix(host: Host, clone: Path, fix: Pull) -> Attribution | Blamed:
-    """The commit that owns most of the lines the fix changed or deleted, or why there is none."""
+    """The commit that owns most of the lines the fix changed or deleted, or why there is none.
+
+    `--first-parent` makes a line belong to the commit that brought it into the branch: the merge commit of its PR in a repo
+    that merges with merge commits (the one `mergeCommit` names), the squash commit in one that squashes. Without it a PR
+    spread over three commits would lose each of its lines to its own commit, and a one-commit PR would outweigh it.
+    """
     ranges = old_ranges(host, clone, fix.merge_commit)
     if not ranges:
         return Attribution("no-old-lines")
@@ -475,7 +481,8 @@ def blame_fix(host: Host, clone: Path, fix: Pull) -> Attribution | Blamed:
     for file, first, count in ranges:
         insertion = count == 0  # its neighbours each carry half a line
         low, high = (max(1, first), first + 1) if insertion else (first, first + count - 1)
-        done = git(host, clone, "blame", "-w", "--porcelain", "-L", f"{low},{high}", f"{fix.merge_commit}^1", "--", file)
+        args = ("blame", "-w", "--first-parent", "--porcelain", "-L", f"{low},{high}", f"{fix.merge_commit}^1", "--", file)
+        done = git(host, clone, *args)
         if done.code != 0:  # an empty file, a submodule: nothing to blame there
             error = error or _reason(done)
             continue
