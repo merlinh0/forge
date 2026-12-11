@@ -289,3 +289,19 @@ def test_cli_report_defaults_to_the_latest_file_of_its_own_suite(home: Path, ctx
     assert "main-task" in out[0] and "review" not in out[0]
     with pytest.raises(SystemExit):
         main(["bench", "report", "--suite", "a/b"], context)
+
+
+def test_a_work_copy_that_cannot_be_deleted_keeps_the_result(tmp_path: Path) -> None:
+    suite = bench.load(suite_profile(tmp_path))
+    runs = bench.plan(suite, None, None, repeats=1)
+    results_file, logged = tmp_path / "r.jsonl", list[str]()
+
+    def stuck_rmtree(path: object) -> None:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(bench.shutil, "rmtree", stuck_rmtree)
+        results = bench.run(suite, runs, tmp_path / "work", results_file, {"PATH": "/usr/bin:/bin"}, FakeOmp(), log=logged.append)
+
+    assert bench.read_results([results_file]) == results and len(results) == len(runs)
+    assert sum("could not delete the work copy" in line for line in logged) == len(runs)

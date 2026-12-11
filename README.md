@@ -140,7 +140,7 @@ Each run starts from a fresh copy of the task: its own git repository, its own s
 - wall time;
 - lines changed.
 
-Runs are interleaved across arms, so a slow provider hits every arm alike. Results are appended run by run, so an interrupted bench keeps what finished. The report shows medians per arm and deltas against the baseline; a run omp could not start (a bad flag, a missing path) is left out and listed. With a few runs per arm the deltas are noisy: trust a difference only when it holds across repeats and tasks. When a tool earns its place, set its `status` to `adopted` and point `evidence` at the results file.
+Runs are interleaved across arms, so a slow provider hits every arm alike. Results are appended run by run, so an interrupted bench keeps what finished. Each run's work copy is deleted once its checks are done (its logs and transcripts stay); `--keep-work` keeps it. The report shows medians per arm and deltas against the baseline; a run omp could not start (a bad flag, a missing path) is left out and listed. With a few runs per arm the deltas are noisy: trust a difference only when it holds across repeats and tasks. When a tool earns its place, set its `status` to `adopted` and point `evidence` at the results file.
 
 ## Outcomes
 

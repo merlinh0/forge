@@ -261,10 +261,13 @@ def run(
         run_dir = work_root / f"{i:03d}-{task.name}-{arm.name}-{repeat}"
         result = _run_one(suite, omp, task, arm, repeat, run_dir, env, process)
         results.append(result)
-        if not keep_work:  # 30 runs of a large repository filled a disk with copies nobody reads again
-            shutil.rmtree(run_dir / "work")
         with results_file.open("a", encoding="utf-8") as f:  # one line per run: a crash keeps what finished
             f.write(json.dumps(asdict(result)) + "\n")
+        if not keep_work:  # 30 runs of a large repository filled a disk with copies nobody reads again
+            try:
+                shutil.rmtree(run_dir / "work")
+            except OSError as e:  # a read-only tree (a Go module cache): the result is saved, the copy stays
+                log(f"    could not delete the work copy {run_dir / 'work'}: {e}")
         status = "solved" if result.solved else "NOT solved"
         failed = "" if ran(result) else f" · omp exited with {result.omp_exit}: left out of the medians, see omp.log"
         log(f"    {status} · ${result.cost:.3f} · {result.seconds:.0f}s{failed}")
